@@ -263,6 +263,7 @@ impl<'a> DwgObjectWriter<'a> {
             c.handle,
             c.owner_handle,
             &c.layer,
+            c.layer_handle,
             &c.color,
             &c.line_weight,
             &c.transparency,
@@ -1039,10 +1040,12 @@ impl<'a> DwgObjectWriter<'a> {
                 // Rect height BD
                 self.writer
                     .write_bit_double(e.rectangle_height.unwrap_or(0.0));
+                // AWE (T43/M2): AutoCAD repeats the laid-out extents here;
+                // writing 0 dropped them (and 16 bytes) from every MTEXT.
                 // Extents width BD
-                self.writer.write_bit_double(0.0);
+                self.writer.write_bit_double(e.extents_width);
                 // Extents height BD
-                self.writer.write_bit_double(0.0);
+                self.writer.write_bit_double(e.extents_height);
                 // ── END redundant fields ──
 
                 let col = &e.column_data;
@@ -1335,6 +1338,7 @@ impl<'a> DwgObjectWriter<'a> {
                 seqend_handle,
                 e.common.handle,
                 &e.common.layer,
+                e.common.layer_handle,
                 &e.common.color,
                 &crate::types::LineWeight::ByLayer,
                 &crate::types::Transparency::default(),
@@ -1376,6 +1380,7 @@ impl<'a> DwgObjectWriter<'a> {
             handle,
             owner,
             &att.common.layer,
+            att.common.layer_handle,
             &att.common.color,
             &att.common.line_weight,
             &att.common.transparency,
@@ -2653,7 +2658,7 @@ impl<'a> DwgObjectWriter<'a> {
                 None
             };
             self.next_handle = (i + 1 < vertex_handles.len()).then(|| vertex_handles[i + 1]);
-            self.write_vertex2d(v, vh, e.common.handle, &e.common.layer, &e.common.color);
+            self.write_vertex2d(v, vh, e.common.handle, &e.common.layer, e.common.layer_handle, &e.common.color);
         }
 
         // Write SEQEND — last in polyline chain
@@ -2664,6 +2669,7 @@ impl<'a> DwgObjectWriter<'a> {
             seqend_handle,
             e.common.handle,
             &e.common.layer,
+            e.common.layer_handle,
             &e.common.color,
             &crate::types::LineWeight::ByLayer,
             &crate::types::Transparency::default(),
@@ -2699,6 +2705,7 @@ impl<'a> DwgObjectWriter<'a> {
         vertex_handle: Handle,
         owner: Handle,
         parent_layer: &str,
+        parent_layer_handle: Option<Handle>,
         parent_color: &crate::types::Color,
     ) {
         self.write_common_entity_data(
@@ -2706,6 +2713,7 @@ impl<'a> DwgObjectWriter<'a> {
             vertex_handle,
             owner,
             parent_layer,
+            parent_layer_handle,
             parent_color,
             &crate::types::LineWeight::ByLayer,
             &crate::types::Transparency::default(),
@@ -2822,7 +2830,7 @@ impl<'a> DwgObjectWriter<'a> {
                 None
             };
             self.next_handle = (i + 1 < vertex_handles.len()).then(|| vertex_handles[i + 1]);
-            self.write_vertex3d(v, vh, e.common.handle, &e.common.layer, &e.common.color);
+            self.write_vertex3d(v, vh, e.common.handle, &e.common.layer, e.common.layer_handle, &e.common.color);
         }
 
         // Write SEQEND — last in polyline chain
@@ -2833,6 +2841,7 @@ impl<'a> DwgObjectWriter<'a> {
             seqend_handle,
             e.common.handle,
             &e.common.layer,
+            e.common.layer_handle,
             &e.common.color,
             &crate::types::LineWeight::ByLayer,
             &crate::types::Transparency::default(),
@@ -2868,6 +2877,7 @@ impl<'a> DwgObjectWriter<'a> {
         vertex_handle: Handle,
         owner: Handle,
         parent_layer: &str,
+        parent_layer_handle: Option<Handle>,
         parent_color: &crate::types::Color,
     ) {
         self.write_common_entity_data(
@@ -2875,6 +2885,7 @@ impl<'a> DwgObjectWriter<'a> {
             vertex_handle,
             owner,
             parent_layer,
+            parent_layer_handle,
             parent_color,
             &crate::types::LineWeight::ByLayer,
             &crate::types::Transparency::default(),
@@ -3043,6 +3054,7 @@ impl<'a> DwgObjectWriter<'a> {
             seqend_handle,
             e.common.handle,
             &e.common.layer,
+            e.common.layer_handle,
             &e.common.color,
             &crate::types::LineWeight::ByLayer,
             &crate::types::Transparency::default(),
@@ -3138,6 +3150,7 @@ impl<'a> DwgObjectWriter<'a> {
                 vh,
                 e.common.handle,
                 &e.common.layer,
+                e.common.layer_handle,
                 &e.common.color,
                 &crate::types::LineWeight::ByLayer,
                 &crate::types::Transparency::default(),
@@ -3173,6 +3186,7 @@ impl<'a> DwgObjectWriter<'a> {
             seqend_handle,
             e.common.handle,
             &e.common.layer,
+            e.common.layer_handle,
             &e.common.color,
             &crate::types::LineWeight::ByLayer,
             &crate::types::Transparency::default(),

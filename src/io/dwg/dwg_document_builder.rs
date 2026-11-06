@@ -3566,8 +3566,21 @@ impl DwgDocumentBuilder {
             (document.header.dim_linetype1_handle, 1),
             (document.header.dim_linetype2_handle, 2),
         ] {
-            if let Some(lt) = document.line_types.iter().find(|l| l.handle == handle) {
-                let name = lt.name.clone();
+            // AWE (T20/F5): a null DIMLTYPE / DIMLTEX1 / DIMLTEX2 handle means
+            // "not set". Clear the name (the header default is "ByBlock") so the
+            // writer keeps the handle null instead of resolving the default
+            // name to the BYBLOCK linetype. DXF has the same state as an empty
+            // group 6 value.
+            let name = if handle.is_null() {
+                Some(String::new())
+            } else {
+                document
+                    .line_types
+                    .iter()
+                    .find(|l| l.handle == handle)
+                    .map(|lt| lt.name.clone())
+            };
+            if let Some(name) = name {
                 match slot {
                     0 => document.header.dim_linetype_name = name,
                     1 => document.header.dim_linetype1_name = name,

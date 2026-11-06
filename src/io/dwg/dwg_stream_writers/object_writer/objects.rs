@@ -1182,8 +1182,12 @@ impl<'a> DwgObjectWriter<'a> {
             self.writer.write_byte(value.modern_unknown_byte);
             self.writer.write_variable_text(&value.name);
             // The R2010+ flags field carries the table style flags.
-            self.writer
-                .write_bit_long((value.effective_flags().bits() & !STALE_TABLE_STYLE_FLAG) as i32);
+            // AWE (T20/F5): bit 8 comes from the value read from the file
+            // (`modern_unknown_long1`; 8 is also the `TableStyle::new` default),
+            // not from `flags`, so a drawing saved by AutoCAD keeps it.
+            let flags = (value.effective_flags().bits() & !STALE_TABLE_STYLE_FLAG) as i32;
+            let kept = value.modern_unknown_long1 & STALE_TABLE_STYLE_FLAG as i32;
+            self.writer.write_bit_long(flags | kept);
             self.writer.write_bit_long(value.modern_unknown_long2);
             self.writer.write_handle(
                 DwgReferenceType::HardOwnership,

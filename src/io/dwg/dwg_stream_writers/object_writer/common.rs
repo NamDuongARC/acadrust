@@ -315,7 +315,27 @@ impl<'a> DwgObjectWriter<'a> {
     /// never added, or renamed a layer in place so the entities still carry the
     /// old name. Fall back to layer "0", which every drawing has and which
     /// cannot be renamed or deleted, so the reference stays resolvable.
-    fn entity_layer_handle(&self, layer: &str) -> Handle {
+    ///
+    /// AWE (T20/F1): when the entity still carries the layer handle it was read
+    /// with, and that handle names a layer record whose name agrees with
+    /// `layer`, write that handle. Entities that reference a per-viewport
+    /// override record (`<base> @ <n>`) are read back with `layer = <base>`, so
+    /// resolving by name alone moved them onto the base layer whenever they
+    /// were re-encoded or saved to another version. A handle that no longer
+    /// agrees with the name (the caller changed `layer`) is ignored and the
+    /// name wins, as before.
+    fn entity_layer_handle(&self, layer: &str, layer_handle: Option<Handle>) -> Handle {
+        if let Some(handle) = layer_handle.filter(|h| !h.is_null()) {
+            let agrees = self
+                .document
+                .layers
+                .iter()
+                .find(|entry| entry.handle == handle)
+                .is_some_and(|entry| layer_name_agrees(&entry.name, layer));
+            if agrees {
+                return handle;
+            }
+        }
         if let Some(entry) = self.document.layers.get(layer) {
             if !entry.handle.is_null() {
                 return entry.handle;
@@ -341,6 +361,7 @@ impl<'a> DwgObjectWriter<'a> {
         handle: Handle,
         owner_handle: Handle,
         layer: &str,
+        layer_handle: Option<Handle>,
         color: &Color,
         line_weight: &crate::types::LineWeight,
         transparency: &Transparency,
@@ -455,7 +476,7 @@ impl<'a> DwgObjectWriter<'a> {
         // ── R13-R14 only: layer + linetype ──
         if self.version.r13_14_only() {
             // Layer handle (HANDLE: hard pointer)
-            let layer_h = self.entity_layer_handle(layer);
+            let layer_h = self.entity_layer_handle(layer, layer_handle);
             self.writer
                 .write_handle(DwgReferenceType::HardPointer, layer_h.value());
 
@@ -535,7 +556,7 @@ impl<'a> DwgObjectWriter<'a> {
         }
 
         // ── R2000+: Layer handle (HANDLE: hard pointer) ──
-        let layer_h = self.entity_layer_handle(layer);
+        let layer_h = self.entity_layer_handle(layer, layer_handle);
         self.writer
             .write_handle(DwgReferenceType::HardPointer, layer_h.value());
 
@@ -870,6 +891,20 @@ impl<'a> DwgObjectWriter<'a> {
                 opaque_extra.push((app_handle, bytes));
             }
         }
+        // AWE (T43/M6): a VISUALSTYLE written in the R2010+ layout must not
+        // carry the ACAD `AcDbSavedByObjectVersion` marker. AutoCAD adds that
+        // marker when it saves the style down to the pre-R2010 layout (this
+        // writer adds it too, see `write_visual_style`); kept on an R2010+
+        // record it announces the old layout for a record in the new one.
+        if self.version.r2010_plus()
+            && self
+                .document
+                .classes
+                .get_by_name("VISUALSTYLE")
+                .is_some_and(|class| class.class_number == type_code)
+        {
+            self.strip_saved_by_object_version(&mut eed);
+        }
         self.write_extended_data_with(&eed, &opaque_extra);
 
         // ── R13-R14 Only: size placeholder (after xdata, before owner) ──
@@ -1036,6 +1071,65 @@ impl<'a> DwgObjectWriter<'a> {
 
     pub fn write_extended_data(&mut self, xdata: &crate::xdata::ExtendedData) {
         self.write_extended_data_with(xdata, &[]);
+    }
+
+    /// AWE (T43/M6): remove the ACAD `AcDbSavedByObjectVersion` marker (the
+    /// string and the object version after it) from `eed`, whether it is
+    /// held as a verbatim block or as a decoded record.
+    fn strip_saved_by_object_version(&self, eed: &mut crate::xdata::ExtendedData) {
+        use crate::xdata::{ExtendedDataRecord, XDataValue};
+        const MARKER: &str = "AcDbSavedByObjectVersion";
+        let Some(acad) = self.document.app_ids.get("ACAD") else {
+            return;
+        };
+        let is_marker = |value: &XDataValue| matches!(value, XDataValue::String(s) if s == MARKER);
+        if let Some(position) = eed
+            .raw_dwg_eed
+            .iter()
+            .position(|(app, _)| *app == acad.handle.value())
+        {
+            let decoded = crate::io::dwg::eed_codec::decode_values(
+                &eed.raw_dwg_eed[position].1,
+                self.version.r2007_plus(),
+                |handle| {
+                    self.document
+                        .layers
+                        .iter()
+                        .find(|layer| layer.handle.value() == handle)
+                        .map(|layer| layer.name.clone())
+                },
+            );
+            if let Some(values) = decoded.filter(|values| values.iter().any(is_marker)) {
+                eed.raw_dwg_eed.remove(position);
+                if eed.get_record(&acad.name).is_none() {
+                    let mut record = ExtendedDataRecord::new(&acad.name);
+                    record.values = values;
+                    eed.add_record(record);
+                }
+            }
+        }
+        if eed
+            .get_record(&acad.name)
+            .is_some_and(|record| record.values.iter().any(is_marker))
+        {
+            let record = eed.remove_record(&acad.name).expect("record exists");
+            let mut kept = Vec::with_capacity(record.values.len());
+            let mut values = record.values.into_iter().peekable();
+            while let Some(value) = values.next() {
+                if is_marker(&value) {
+                    if matches!(values.peek(), Some(XDataValue::Integer16(_))) {
+                        values.next();
+                    }
+                    continue;
+                }
+                kept.push(value);
+            }
+            if !kept.is_empty() {
+                let mut record = ExtendedDataRecord::new(&acad.name);
+                record.values = kept;
+                eed.add_record(record);
+            }
+        }
     }
 
     pub fn write_extended_data_with(
@@ -1215,6 +1309,28 @@ pub(crate) fn write_modular_char_bytes(output: &mut Vec<u8>, value: usize) {
 }
 
 // ── Tests ──────────────────────────────────────────────────────────
+/// AWE (T20/F1): does the layer record named `record_name` stand for the entity
+/// layer `entity_layer`? True for the same name (compared like a table
+/// lookup, see `tables::normalize_name`) and for a per-viewport override
+/// record `<entity_layer> @ <digits>`, which the DWG reader resolves to its
+/// base name.
+fn layer_name_agrees(record_name: &str, entity_layer: &str) -> bool {
+    use crate::tables::normalize_name;
+    let entity_layer = normalize_name(entity_layer);
+    if normalize_name(record_name) == entity_layer {
+        return true;
+    }
+    match record_name.rsplit_once(" @ ") {
+        Some((base, viewport)) => {
+            !base.is_empty()
+                && !viewport.is_empty()
+                && viewport.bytes().all(|b| b.is_ascii_digit())
+                && normalize_name(base) == entity_layer
+        }
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1261,3 +1377,4 @@ mod tests {
         assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), 0x7FFF);
     }
 }
+

@@ -1356,9 +1356,18 @@ fn prepare_header(
 
     // R2007+: current_material_handle — validate against emitted objects.
     // Unsupported raw materials may be dropped during a version conversion.
+    // AWE (T43/M3): a pre-R2007 drawing has no CMATERIAL. AutoCAD stores the
+    // ByLayer material there in every R2007+ file it writes.
     {
         if !emitted(h.current_material_handle) {
-            h.current_material_handle = Handle::NULL;
+            h.current_material_handle =
+                super::dwg_stream_writers::object_writer::named_object_entry(
+                    document,
+                    "ACAD_MATERIAL",
+                    "ByLayer",
+                )
+                .filter(|handle| emitted(*handle))
+                .unwrap_or(Handle::NULL);
         }
     }
 

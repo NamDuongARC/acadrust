@@ -39,6 +39,40 @@ use crate::types::{BoundingBox3D, DxfVersion, Handle};
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
+/// AWE (T43): the record stored under `entry` in the named-object dictionary
+/// `dictionary` (for example `ACAD_MATERIAL` / `Global`), if both exist.
+///
+/// R2007 added references that AutoCAD always fills in a file of that
+/// version or later (the current material, each layer's material, the
+/// visual style of a viewport configuration). A drawing read from an older
+/// version has none; the writer then takes the record AutoCAD would use from
+/// these dictionaries.
+pub(crate) fn named_object_entry(
+    document: &CadDocument,
+    dictionary: &str,
+    entry: &str,
+) -> Option<Handle> {
+    let mut root = document.header.named_objects_dict_handle;
+    if !matches!(document.objects.get(&root), Some(ObjectType::Dictionary(_))) {
+        root = document
+            .objects
+            .iter()
+            .filter_map(|(handle, object)| match object {
+                ObjectType::Dictionary(d) if d.owner.is_null() => Some((d.entries.len(), *handle)),
+                _ => None,
+            })
+            .max_by_key(|(entries, handle)| (*entries, handle.value()))
+            .map(|(_, handle)| handle)?;
+    }
+    let ObjectType::Dictionary(root) = document.objects.get(&root)? else {
+        return None;
+    };
+    let ObjectType::Dictionary(dictionary) = document.objects.get(&root.get(dictionary)?)? else {
+        return None;
+    };
+    dictionary.get(entry).filter(|handle| !handle.is_null())
+}
+
 pub(crate) fn paper_space_block_handle(document: &CadDocument) -> Handle {
     document
         .block_records
@@ -957,10 +991,14 @@ impl<'a> DwgObjectWriter<'a> {
 
         if self.version.r2007_plus() {
             // Material handle
+            // AWE (T43/M4): a layer read from a pre-R2007 file has no
+            // material; AutoCAD gives every layer the Global material.
             let material = if self.is_writable_object(&layer.material) {
                 layer.material
             } else {
-                Handle::NULL
+                named_object_entry(self.document, "ACAD_MATERIAL", "Global")
+                    .filter(|handle| self.is_writable_object(handle))
+                    .unwrap_or(Handle::NULL)
             };
             self.writer
                 .write_handle(DwgReferenceType::HardPointer, material.value());
@@ -1489,10 +1527,17 @@ impl<'a> DwgObjectWriter<'a> {
                 vport.background_handle.value(),
             );
             // Visual Style handle H 348 hard pointer (code 5)
-            self.writer.write_handle(
-                DwgReferenceType::HardPointer,
-                vport.visual_style_handle.value(),
-            );
+            // AWE (T43/M5): a viewport configuration read from a pre-R2007
+            // file has no visual style; AutoCAD stores 2dWireframe.
+            let visual_style = if self.is_writable_object(&vport.visual_style_handle) {
+                vport.visual_style_handle
+            } else {
+                named_object_entry(self.document, "ACAD_VISUALSTYLE", "2dWireframe")
+                    .filter(|handle| self.is_writable_object(handle))
+                    .unwrap_or(Handle::NULL)
+            };
+            self.writer
+                .write_handle(DwgReferenceType::HardPointer, visual_style.value());
             // Sun handle H 361 hard owner (code 3)
             self.writer
                 .write_handle(DwgReferenceType::HardOwnership, vport.sun_handle.value());
@@ -2379,6 +2424,7 @@ impl<'a> DwgObjectWriter<'a> {
             common.handle,
             common.owner_handle,
             &common.layer,
+            common.layer_handle,
             &common.color,
             &common.line_weight,
             &common.transparency,
@@ -2442,6 +2488,7 @@ impl<'a> DwgObjectWriter<'a> {
             common.handle,
             common.owner_handle,
             &common.layer,
+            common.layer_handle,
             &common.color,
             &common.line_weight,
             &common.transparency,

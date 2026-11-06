@@ -91,6 +91,7 @@ impl DwgObjectWriter<'_> {
             common.handle,
             common.owner_handle,
             &common.layer,
+            common.layer_handle,
             &common.color,
             &common.line_weight,
             &common.transparency,

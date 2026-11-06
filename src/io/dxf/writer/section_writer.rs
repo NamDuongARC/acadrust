@@ -4480,17 +4480,21 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_double(46, h)?;
         }
         // Background fill — only when enabled by the flags.
-        if mtext.background_fill_flags != 0 {
+        // AWE (T43/M1): AutoCAD writes the group as 90, 63, [421], 45, 441 and
+        // rejects an MTEXT without 63 or 441 ("Xdata wasn't read", the whole
+        // DXF is discarded). 63 is always present (the nearest ACI for a true
+        // colour, which then follows in 421) and 441 is written even when 0.
+        // The group exists from AC1018 (background masks appeared there); an
+        // older DXF has no such codes.
+        if mtext.background_fill_flags != 0 && self.dxf_version >= DxfVersion::AC1018 {
             self.writer.write_i32(90, mtext.background_fill_flags)?;
-            self.writer.write_double(45, mtext.background_scale)?;
+            self.writer
+                .write_i16(63, mtext.background_color.approximate_index())?;
             if let Some(tc) = mtext.background_color.to_true_color_value() {
                 self.writer.write_i32(421, tc)?;
-            } else if let Some(idx) = mtext.background_color.index() {
-                self.writer.write_i16(63, idx as i16)?;
             }
-            if mtext.background_transparency != 0 {
-                self.writer.write_i32(441, mtext.background_transparency)?;
-            }
+            self.writer.write_double(45, mtext.background_scale)?;
+            self.writer.write_i32(441, mtext.background_transparency)?;
         }
         // R2018+ keeps the column layout in the MTEXT's embedded object, as
         // the reference application writes it (it misreads the standard
