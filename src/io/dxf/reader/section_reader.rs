@@ -849,13 +849,10 @@ fn class_dxf_hatch_context_boundary(
             })),
             2 => {
                 let counter_clockwise = fields.bool(section, 73);
-                let mut start_angle = fields.f64(section, 50).to_radians();
-                let mut end_angle = fields.f64(section, 51).to_radians();
-                // A clockwise edge's angles are stored as 360 minus each.
-                if !counter_clockwise {
-                    start_angle = std::f64::consts::TAU - start_angle;
-                    end_angle = std::f64::consts::TAU - end_angle;
-                }
+                // AWE (T140/V3): a clockwise edge keeps its mirrored angles, as
+                // read from DWG (see the HATCH arc edge writer).
+                let start_angle = fields.f64(section, 50).to_radians();
+                let end_angle = fields.f64(section, 51).to_radians();
                 path.add_edge(BoundaryEdge::CircularArc(CircularArcEdge {
                     center: fields.point2(section, 10),
                     radius: fields.f64(section, 40),
@@ -962,7 +959,7 @@ fn dynamic_block_cpp_name(name: &str) -> &'static str {
         "BLOCKLOOKUPGRIP" => "AcDbBlockLookupGrip",
         "BLOCKROTATIONGRIP" => "AcDbBlockRotationGrip",
         "BLOCKMOVEACTION" => "AcDbBlockMoveAction",
-        "BLOCKROTATEACTION" => "AcDbBlockRotationAction",
+        "BLOCKROTATEACTION" => "AcDbBlockRotateAction",
         "BLOCKSCALEACTION" => "AcDbBlockScaleAction",
         "BLOCKVISIBILITYGRIP" => "AcDbBlockVisibilityGrip",
         "BLOCKVISIBILITYPARAMETER" => "AcDbBlockVisibilityParameter",
@@ -12494,6 +12491,11 @@ impl<'a> SectionReader<'a> {
         let (storage, envelope, _, _) = Ole2Frame::decode_payload(&data);
         ole.storage = storage;
         ole.envelope = envelope;
+        // AWE (T290): keep the data bytes; they are written back while they still describe
+        // the frame (the 10/11 corners must match the geometry wrapper's).
+        if !data.is_empty() {
+            ole.source_payload = Some(std::sync::Arc::new(data));
+        }
 
         Ok(Some(ole))
     }
@@ -16129,11 +16131,8 @@ impl<'a> SectionReader<'a> {
                 }
             }
         }
-        // A clockwise edge's angles are stored as 360 minus each (see the writer).
-        if !edge.counter_clockwise {
-            edge.start_angle = std::f64::consts::TAU - edge.start_angle;
-            edge.end_angle = std::f64::consts::TAU - edge.end_angle;
-        }
+        // AWE (T140/V3): a clockwise edge keeps its mirrored angles, as read
+        // from DWG (see the HATCH arc edge writer).
         Ok(edge)
     }
 

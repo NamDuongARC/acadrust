@@ -16,6 +16,9 @@ use crate::types::{Color, Handle, LineWeight, Vector2, Vector3};
 use super::common;
 use super::DwgObjectWriter;
 
+/// AWE (T292b): largest encrypted SAT block in an inline ACIS record.
+const SAT_BLOCK_SIZE: usize = 4096;
+
 struct ArchitectureRecordBody {
     type_code: i16,
     has_ds_data: bool,
@@ -119,17 +122,21 @@ impl<'a> DwgObjectWriter<'a> {
         // Verbatim passthrough: the entity still carries the exact bytes it was read
         // from, the target is the same version, and nothing the writer would
         // rewrite differs. Skipped for pre-R2004 (records embed prev/next entity
-        // links there) and for ACIS entities on R2013+ (their SAB bodies live in
-        // the AcDs section, which is assembled from what gets written).
+        // links there). ACIS entities on R2013+ keep their SAB bodies in the
+        // AcDs section, which is assembled from what gets written: a verbatim
+        // record queues its unchanged body there (AWE T277), but only while the
+        // record's `has_ds_data` flag still matches the body this writer emits.
         if let Some(raw) = &entity.common().raw_record {
             let handle = entity.common().handle;
-            let acis = matches!(
-                entity,
-                EntityType::Solid3D(_)
-                    | EntityType::Region(_)
-                    | EntityType::Body(_)
-                    | EntityType::Surface(_)
-            );
+            let modeler = modeler_acis_data(entity);
+            let acis = modeler.is_some();
+            let acds_record = acis && self.version.r2013_plus(self.dxf_version);
+            // SURFACE keeps the previous behaviour (always re-encoded on R2013+).
+            let acds_consistent = !matches!(entity, EntityType::Surface(_))
+                && modeler.is_some_and(|data| {
+                    entity.common().has_ds_data
+                        == (self.needs_acds_section() && data.contributes_sab())
+                });
             // Compound entities own follow-up records (VERTEX…/ATTRIB…/SEQEND) that the
             // reader folded into them; the writer emits those alongside, so they must
             // go through the normal path. An INSERT without attributes owns none, and
@@ -157,7 +164,7 @@ impl<'a> DwgObjectWriter<'a> {
                 && !frame_only_mtext
                 && !stale_paper_owner
                 && !architecture
-                && !(acis && self.version.r2013_plus(self.dxf_version))
+                && !(acds_record && !acds_consistent)
                 && !self.owner_overrides.contains_key(&handle)
                 // EED naming an application this drawing has no APPID for
                 // (carried in from another drawing) is dropped on the normal
@@ -167,6 +174,9 @@ impl<'a> DwgObjectWriter<'a> {
                 });
             if ok {
                 self.register_raw_object(handle, &raw.data, raw.handle_bits);
+                if acds_record {
+                    self.queue_raw_entity_sab(entity);
+                }
                 return;
             }
         }
@@ -1229,10 +1239,12 @@ impl<'a> DwgObjectWriter<'a> {
         // Extrusion 3BD 210
         self.writer.write_3bit_double(e.normal);
         // Has ATTRIBs B 66
-        self.writer.write_bit(e.has_attributes());
+        // AWE (T72/S1): an INSERT read with a SEQEND but no ATTRIB keeps both.
+        let attributes_follow = e.attributes_follow();
+        self.writer.write_bit(attributes_follow);
 
         // R2004+: owned object count when has_attribs
-        let (attrib_handles, seqend_handle) = if e.has_attributes() {
+        let (attrib_handles, seqend_handle) = if attributes_follow {
             // Preserve existing attribute handles and allocate only missing ones.
             let ahs: Vec<Handle> = e
                 .attributes
@@ -1283,7 +1295,7 @@ impl<'a> DwgObjectWriter<'a> {
         }
 
         // Attribute owned handles (if present)
-        if e.has_attributes() {
+        if attributes_follow {
             if self.version.r13_15_only() {
                 // R13-R2000: first attrib, last attrib
                 let first = attrib_handles.first().copied().unwrap_or(Handle::NULL);
@@ -1306,7 +1318,7 @@ impl<'a> DwgObjectWriter<'a> {
         self.register_object(e.common.handle);
 
         // Write child ATTRIB entities + SEQEND
-        if e.has_attributes() {
+        if attributes_follow {
             let saved_prev = self.prev_handle.take();
             let saved_next = self.next_handle.take();
 
@@ -1333,35 +1345,7 @@ impl<'a> DwgObjectWriter<'a> {
             // Write SEQEND
             self.prev_handle = None;
             self.next_handle = None;
-            self.write_common_entity_data(
-                common::OBJ_SEQEND,
-                seqend_handle,
-                e.common.handle,
-                &e.common.layer,
-                e.common.layer_handle,
-                &e.common.color,
-                &crate::types::LineWeight::ByLayer,
-                &crate::types::Transparency::default(),
-                false,
-                1.0,
-                "ByLayer",
-                &None,
-                &crate::xdata::ExtendedData::default(),
-                &[],
-                &None,
-                None,
-                None,
-                0,
-                &None,
-                0,
-                0,
-                &None,
-                &None,
-                &None,
-                &None,
-                &None,
-            );
-            self.register_object(seqend_handle);
+            self.write_seqend_record(seqend_handle, &e.common, e.seqend.as_deref());
 
             self.prev_handle = saved_prev;
             self.next_handle = saved_next;
@@ -1650,10 +1634,18 @@ impl<'a> DwgObjectWriter<'a> {
                 // UseKnotParameter. Omitting bit 8 makes readers parse the
                 // following fit-point body as control-point data.
                 flags1 |= 1 | 8;
-                if e.flags.closed {
-                    flags1 |= 4;
-                } else {
+                // AWE (T273/R1): bit 4 makes the record a periodic closed fit spline, which
+                // ignores the end tangents. A legacy closed fit spline (pre-R2013
+                // record, or AutoCAD's own R2018 copy of one: flags1 = 9) repeats
+                // its first fit point instead, and `flags.closed` is only
+                // inferred from that. Keep the bit as read; synthesize it only for
+                // splines that carry no DWG flag word (built in memory).
+                let flag_word_read = e.dwg_flags1 & 1 != 0;
+                let legacy_fit_record = e.dwg_scenario == Some(2);
+                if !e.flags.closed {
                     flags1 &= !4;
+                } else if !flag_word_read && !legacy_fit_record {
+                    flags1 |= 4;
                 }
             } else {
                 // Control-point records carry their closed state in the
@@ -2255,6 +2247,17 @@ impl<'a> DwgObjectWriter<'a> {
 
     // â”€â”€ Viewport entity â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+    /// Handle of the VX (viewport entity header) record that points at
+    /// `viewport`, or NULL. R13–R2000 viewports carry it as a back link.
+    fn vx_record_for_viewport(&self, viewport: Handle) -> Handle {
+        self.document
+            .vx_table
+            .iter()
+            .find(|record| record.viewport == viewport)
+            .map(|record| record.handle)
+            .unwrap_or(Handle::NULL)
+    }
+
     fn write_viewport_entity(&mut self, e: &Viewport) {
         if self.version.r13_14_only() {
             let mut common = e.common.clone();
@@ -2271,13 +2274,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.writer.write_3bit_double(e.center);
             self.writer.write_bit_double(e.width);
             self.writer.write_bit_double(e.height);
-            let header = self
-                .document
-                .vx_table
-                .iter()
-                .find(|record| record.viewport == e.common.handle)
-                .map(|record| record.handle)
-                .unwrap_or(Handle::NULL);
+            let header = self.vx_record_for_viewport(e.common.handle);
             self.writer
                 .write_handle(DwgReferenceType::HardPointer, header.value());
             self.register_object(e.common.handle);
@@ -2378,9 +2375,17 @@ impl<'a> DwgObjectWriter<'a> {
             e.clip_boundary_handle.value(),
         );
 
-        // R2000 (AC1015) only: VIEWPORT ENT HEADER
+        // R2000 (AC1015) only: VIEWPORT ENT HEADER.
+        // AWE (T292b): the VX record that points at this viewport, NULL when
+        // none does. AC1015 files keep VX records for the viewports of the
+        // last active layout, and each of those viewports points back at its
+        // record. Writing NULL there while the VX record still names the
+        // viewport makes the reference CAD application abort on open
+        // (`INTERNAL ERROR: VPORT 31`) whenever a layout is the current space.
         if self.version == crate::io::dwg::dwg_version::DwgVersion::AC15 {
-            self.writer.write_handle(DwgReferenceType::HardPointer, 0);
+            let header = self.vx_record_for_viewport(e.common.handle);
+            self.writer
+                .write_handle(DwgReferenceType::HardPointer, header.value());
         }
 
         // Named UCS and Base UCS handles (written for all versions)
@@ -2606,6 +2611,103 @@ impl<'a> DwgObjectWriter<'a> {
 
     // â”€â”€ Polyline2D â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+    /// AWE (T273/R4): handle for a VERTEX or SEQEND child record. Keeps
+    /// `handle` (the one it was read with) unless it is NULL, already taken
+    /// by this record set, already written, or names another entity or object
+    /// (a stale copy carried by a cloned entity); those get a fresh handle, so
+    /// the file never holds two records under one handle.
+    fn child_handle(
+        &mut self,
+        handle: Handle,
+        taken: &mut std::collections::HashSet<u64>,
+    ) -> Handle {
+        let h = handle.value();
+        let free = !handle.is_null()
+            && !taken.contains(&h)
+            && !self.registered_handles.contains(&h)
+            && !self.document.entity_index.contains_key(&handle)
+            && !self.document.objects.contains_key(&handle);
+        let chosen = if free { handle } else { self.alloc_handle() };
+        taken.insert(chosen.value());
+        chosen
+    }
+
+    /// AWE (T273/R11): the SEQEND record closing a VERTEX or ATTRIB sequence of
+    /// `parent`. A SEQEND read from the file keeps its own common data
+    /// (lineweight, linetype, linetype scale, color, EED…); one built in memory
+    /// takes the parent's layer and color with ByLayer defaults.
+    fn write_seqend_record(
+        &mut self,
+        handle: Handle,
+        parent: &EntityCommon,
+        seqend: Option<&Seqend>,
+    ) {
+        match seqend {
+            Some(s) => {
+                let c = &s.common;
+                self.write_common_entity_data(
+                    common::OBJ_SEQEND,
+                    handle,
+                    parent.handle,
+                    &c.layer,
+                    c.layer_handle,
+                    &c.color,
+                    &c.line_weight,
+                    &c.transparency,
+                    c.invisible,
+                    c.linetype_scale,
+                    &c.linetype,
+                    &c.linetype_handle,
+                    &c.extended_data,
+                    &c.reactors,
+                    &c.xdictionary_handle,
+                    None,
+                    None,
+                    c.material_flags,
+                    &c.material_handle,
+                    c.shadow_flags,
+                    c.plotstyle_flags,
+                    &c.plotstyle_handle,
+                    &c.color_book_handle,
+                    &c.full_visual_style_handle,
+                    &c.face_visual_style_handle,
+                    &c.edge_visual_style_handle,
+                );
+            }
+            None => {
+                self.write_common_entity_data(
+                    common::OBJ_SEQEND,
+                    handle,
+                    parent.handle,
+                    &parent.layer,
+                    parent.layer_handle,
+                    &parent.color,
+                    &crate::types::LineWeight::ByLayer,
+                    &crate::types::Transparency::default(),
+                    false,
+                    1.0,
+                    "ByLayer",
+                    &None,
+                    &crate::xdata::ExtendedData::default(),
+                    &[],
+                    &None,
+                    None,
+                    None,
+                    0,
+                    &None,
+                    0,
+                    0,
+                    &None,
+                    &None,
+                    &None,
+                    &None,
+                    &None,
+                );
+            }
+        }
+        self.register_object(handle);
+    }
+
     fn write_polyline2d(&mut self, e: &Polyline2D) {
         self.entity_preamble(common::OBJ_POLYLINE_2D, &e.common);
 
@@ -2617,10 +2719,18 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_bit_double(e.elevation);
         self.writer.write_bit_extrusion(e.normal);
 
-        // Allocate handles for vertices and seqend
-        let vertex_handles: Vec<Handle> =
-            (0..e.vertices.len()).map(|_| self.alloc_handle()).collect();
-        let seqend_handle = self.alloc_handle();
+        // AWE (T273/R4): VERTEX and SEQEND keep the handles they were read
+        // with; only new (or clashing) ones are allocated.
+        let mut taken = std::collections::HashSet::new();
+        let vertex_handles: Vec<Handle> = e
+            .vertices
+            .iter()
+            .map(|v| self.child_handle(v.handle, &mut taken))
+            .collect();
+        let seqend_handle = self.child_handle(
+            e.seqend.as_ref().map_or(Handle::NULL, |s| s.common.handle),
+            &mut taken,
+        );
 
         if self.version.r2004_plus() {
             self.writer.write_bit_long(e.vertices.len() as i32);
@@ -2658,69 +2768,36 @@ impl<'a> DwgObjectWriter<'a> {
                 None
             };
             self.next_handle = (i + 1 < vertex_handles.len()).then(|| vertex_handles[i + 1]);
-            self.write_vertex2d(v, vh, e.common.handle, &e.common.layer, e.common.layer_handle, &e.common.color);
+            self.write_vertex2d(v, vh, &e.common);
         }
 
         // Write SEQEND — last in polyline chain
         self.prev_handle = None;
         self.next_handle = None;
-        self.write_common_entity_data(
-            common::OBJ_SEQEND,
-            seqend_handle,
-            e.common.handle,
-            &e.common.layer,
-            e.common.layer_handle,
-            &e.common.color,
-            &crate::types::LineWeight::ByLayer,
-            &crate::types::Transparency::default(),
-            false,
-            1.0,
-            "ByLayer",
-            &None,
-            &crate::xdata::ExtendedData::default(),
-            &[],
-            &None,
-            None,
-            None,
-            0,
-            &None,
-            0,
-            0,
-            &None,
-            &None,
-            &None,
-            &None,
-            &None,
-        );
-        self.register_object(seqend_handle);
+        self.write_seqend_record(seqend_handle, &e.common, e.seqend.as_deref());
 
         // Restore block-level entity chain
         self.prev_handle = saved_prev;
         self.next_handle = saved_next;
     }
 
-    fn write_vertex2d(
-        &mut self,
-        v: &Vertex2D,
-        vertex_handle: Handle,
-        owner: Handle,
-        parent_layer: &str,
-        parent_layer_handle: Option<Handle>,
-        parent_color: &crate::types::Color,
-    ) {
+    /// AWE (T273/E5): a VERTEX takes its POLYLINE's layer, color and
+    /// linetype, as AutoCAD writes it; AUDIT reports `linetype != owner's`
+    /// for a vertex whose linetype differs from its parent's.
+    fn write_vertex2d(&mut self, v: &Vertex2D, vertex_handle: Handle, parent: &EntityCommon) {
         self.write_common_entity_data(
             common::OBJ_VERTEX_2D,
             vertex_handle,
-            owner,
-            parent_layer,
-            parent_layer_handle,
-            parent_color,
+            parent.handle,
+            &parent.layer,
+            parent.layer_handle,
+            &parent.color,
             &crate::types::LineWeight::ByLayer,
             &crate::types::Transparency::default(),
             false,
             1.0,
-            "ByLayer",
-            &None,
+            &parent.linetype,
+            &parent.linetype_handle,
             &crate::xdata::ExtendedData::default(),
             &[],
             &None,
@@ -2780,19 +2857,18 @@ impl<'a> DwgObjectWriter<'a> {
         let closed_flag = if e.flags.closed { 1u8 } else { 0u8 };
         self.writer.write_byte(closed_flag);
 
-        // Allocate handles for any vertex that doesn't have one
+        // AWE (T273/R4): VERTEX and SEQEND keep the handles they were read
+        // with; only new (or clashing) ones are allocated.
+        let mut taken = std::collections::HashSet::new();
         let vertex_handles: Vec<Handle> = e
             .vertices
             .iter()
-            .map(|v| {
-                if v.handle.is_null() {
-                    self.alloc_handle()
-                } else {
-                    v.handle
-                }
-            })
+            .map(|v| self.child_handle(v.handle, &mut taken))
             .collect();
-        let seqend_handle = self.alloc_handle();
+        let seqend_handle = self.child_handle(
+            e.seqend.as_ref().map_or(Handle::NULL, |s| s.common.handle),
+            &mut taken,
+        );
 
         if self.version.r2004_plus() {
             self.writer.write_bit_long(e.vertices.len() as i32);
@@ -2830,69 +2906,41 @@ impl<'a> DwgObjectWriter<'a> {
                 None
             };
             self.next_handle = (i + 1 < vertex_handles.len()).then(|| vertex_handles[i + 1]);
-            self.write_vertex3d(v, vh, e.common.handle, &e.common.layer, e.common.layer_handle, &e.common.color);
+            self.write_vertex3d(v, vh, &e.common);
         }
 
         // Write SEQEND — last in polyline chain
         self.prev_handle = None;
         self.next_handle = None;
-        self.write_common_entity_data(
-            common::OBJ_SEQEND,
-            seqend_handle,
-            e.common.handle,
-            &e.common.layer,
-            e.common.layer_handle,
-            &e.common.color,
-            &crate::types::LineWeight::ByLayer,
-            &crate::types::Transparency::default(),
-            false,
-            1.0,
-            "ByLayer",
-            &None,
-            &crate::xdata::ExtendedData::default(),
-            &[],
-            &None,
-            None,
-            None,
-            0,
-            &None,
-            0,
-            0,
-            &None,
-            &None,
-            &None,
-            &None,
-            &None,
-        );
-        self.register_object(seqend_handle);
+        self.write_seqend_record(seqend_handle, &e.common, e.seqend.as_deref());
 
         // Restore block-level entity chain
         self.prev_handle = saved_prev;
         self.next_handle = saved_next;
     }
 
+    /// AWE (T273/E5): a VERTEX takes its POLYLINE's layer, color and
+    /// linetype, as AutoCAD writes it; AUDIT reports `linetype != owner's`
+    /// for a vertex whose linetype differs from its parent's.
     fn write_vertex3d(
         &mut self,
         v: &Vertex3DPolyline,
         vertex_handle: Handle,
-        owner: Handle,
-        parent_layer: &str,
-        parent_layer_handle: Option<Handle>,
-        parent_color: &crate::types::Color,
+        parent: &EntityCommon,
     ) {
         self.write_common_entity_data(
             common::OBJ_VERTEX_3D,
             vertex_handle,
-            owner,
-            parent_layer,
-            parent_layer_handle,
-            parent_color,
+            parent.handle,
+            &parent.layer,
+            parent.layer_handle,
+            &parent.color,
             &crate::types::LineWeight::ByLayer,
             &crate::types::Transparency::default(),
             false,
             1.0,
-            "ByLayer",
-            &None,
+            &parent.linetype,
+            &parent.linetype_handle,
             &crate::xdata::ExtendedData::default(),
             &[],
             &None,
@@ -3049,35 +3097,7 @@ impl<'a> DwgObjectWriter<'a> {
         // Write SEQEND — last in polyface chain
         self.prev_handle = None;
         self.next_handle = None;
-        self.write_common_entity_data(
-            common::OBJ_SEQEND,
-            seqend_handle,
-            e.common.handle,
-            &e.common.layer,
-            e.common.layer_handle,
-            &e.common.color,
-            &crate::types::LineWeight::ByLayer,
-            &crate::types::Transparency::default(),
-            false,
-            1.0,
-            "ByLayer",
-            &None,
-            &crate::xdata::ExtendedData::default(),
-            &[],
-            &None,
-            None,
-            None,
-            0,
-            &None,
-            0,
-            0,
-            &None,
-            &None,
-            &None,
-            &None,
-            &None,
-        );
-        self.register_object(seqend_handle);
+        self.write_seqend_record(seqend_handle, &e.common, e.seqend.as_deref());
 
         // Restore block-level entity chain
         self.prev_handle = saved_prev;
@@ -3096,19 +3116,18 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_bit_short(e.m_smooth_density);
         self.writer.write_bit_short(e.n_smooth_density);
 
-        // Allocate handles for vertices that don't have one
+        // AWE (T273/R4): VERTEX and SEQEND keep the handles they were read
+        // with; only new (or clashing) ones are allocated.
+        let mut taken = std::collections::HashSet::new();
         let vertex_handles: Vec<Handle> = e
             .vertices
             .iter()
-            .map(|v| {
-                if v.common.handle.is_null() {
-                    self.alloc_handle()
-                } else {
-                    v.common.handle
-                }
-            })
+            .map(|v| self.child_handle(v.common.handle, &mut taken))
             .collect();
-        let seqend_handle = self.alloc_handle();
+        let seqend_handle = self.child_handle(
+            e.seqend.as_ref().map_or(Handle::NULL, |s| s.common.handle),
+            &mut taken,
+        );
 
         if self.version.r2004_plus() {
             self.writer.write_bit_long(e.vertices.len() as i32);
@@ -3145,6 +3164,7 @@ impl<'a> DwgObjectWriter<'a> {
                 None
             };
             self.next_handle = (i + 1 < vertex_handles.len()).then(|| vertex_handles[i + 1]);
+            // AWE (T273/E5): the vertex takes its mesh's linetype too.
             self.write_common_entity_data(
                 common::OBJ_VERTEX_MESH,
                 vh,
@@ -3156,8 +3176,8 @@ impl<'a> DwgObjectWriter<'a> {
                 &crate::types::Transparency::default(),
                 false,
                 1.0,
-                "ByLayer",
-                &None,
+                &e.common.linetype,
+                &e.common.linetype_handle,
                 &crate::xdata::ExtendedData::default(),
                 &[],
                 &None,
@@ -3181,35 +3201,7 @@ impl<'a> DwgObjectWriter<'a> {
         // Write SEQEND — last in polygon mesh chain
         self.prev_handle = None;
         self.next_handle = None;
-        self.write_common_entity_data(
-            common::OBJ_SEQEND,
-            seqend_handle,
-            e.common.handle,
-            &e.common.layer,
-            e.common.layer_handle,
-            &e.common.color,
-            &crate::types::LineWeight::ByLayer,
-            &crate::types::Transparency::default(),
-            false,
-            1.0,
-            "ByLayer",
-            &None,
-            &crate::xdata::ExtendedData::default(),
-            &[],
-            &None,
-            None,
-            None,
-            0,
-            &None,
-            0,
-            0,
-            &None,
-            &None,
-            &None,
-            &None,
-            &None,
-        );
-        self.register_object(seqend_handle);
+        self.write_seqend_record(seqend_handle, &e.common, e.seqend.as_deref());
 
         // Restore block-level entity chain
         self.prev_handle = saved_prev;
@@ -3802,7 +3794,15 @@ impl<'a> DwgObjectWriter<'a> {
         }
         self.writer.write_bit(cell.style.is_some());
         if let Some(style) = &cell.style {
-            let flags = style.override_flags;
+            // AWE (T305): before R2007 the override word ends at the left
+            // border line weight (0x2000). A cell read from DXF can carry
+            // later bits (an AutoCAD 2018 DXF writes 0x40021 where its 2004
+            // save writes 0x21); no data follows them here, so they go.
+            let flags = if self.version.r2007_plus() {
+                style.override_flags
+            } else {
+                style.override_flags & 0x3FFF
+            };
             self.writer.write_bit_long(flags);
             self.writer.write_byte(cell.virtual_edge as u8);
             if flags & 0x01 != 0 {
@@ -3853,6 +3853,69 @@ impl<'a> DwgObjectWriter<'a> {
                 .unwrap_or(&empty);
             self.write_table_cad_value(value);
         }
+    }
+
+    /// AWE (T305): `cell` in the flat pre-R2010 layout
+    /// ([`TableCell::legacy_layout`]). A field cell read from the R2010+
+    /// layout points at a FIELD its TABLECONTENT owns; the flat cell gets the
+    /// field's cached text instead (AutoCAD points the flat cell at the field
+    /// of the `*T` block's MTEXT, which acadrust does not link to the cell).
+    fn legacy_table_cell<'c>(
+        &self,
+        cell: &'c TableCell,
+        row: Option<&CellStyle>,
+        column: Option<&CellStyle>,
+    ) -> std::borrow::Cow<'c, TableCell> {
+        let mut cell = cell.legacy_layout(row, column);
+        if cell.value_handle.is_none() {
+            let text = cell
+                .contents
+                .first()
+                .filter(|content| content.content_type == TableCellContentType::Field)
+                .and_then(|content| content.field_handle)
+                .and_then(|field| self.legacy_field_text(field));
+            if let Some(text) = text {
+                if let Some(content) = cell.to_mut().contents.first_mut() {
+                    content.value = CellValue::text(&text);
+                }
+            }
+        }
+        cell
+    }
+
+    /// AWE (T305): the cached text of a FIELD: its value, or for a `_text`
+    /// field its code with each `%<\_FldIdx n>%` replaced by the value of
+    /// child `n`.
+    fn legacy_field_text(&self, field: Handle) -> Option<String> {
+        use crate::objects::ObjectType;
+        fn cached(field: &crate::objects::Field) -> String {
+            match field.value.display() {
+                "" => field.value_string.clone(),
+                shown => shown.to_string(),
+            }
+        }
+        let Some(ObjectType::Field(field)) = self.document.objects.get(&field) else {
+            return None;
+        };
+        if field.evaluator_id != "_text" {
+            return Some(cached(field));
+        }
+        let mut out = String::new();
+        let mut rest = field.code.as_str();
+        while let Some(at) = rest.find("%<\\_FldIdx ") {
+            out.push_str(&rest[..at]);
+            let after = &rest[at + 11..];
+            let end = after.find(">%")?;
+            let index: usize = after[..end].trim().parse().ok()?;
+            let child = field.child_fields.get(index)?;
+            match self.document.objects.get(child) {
+                Some(ObjectType::Field(child)) => out.push_str(&cached(child)),
+                _ => return None,
+            }
+            rest = &after[end + 2..];
+        }
+        out.push_str(rest);
+        Some(out)
     }
 
     fn write_legacy_table_style_override(&mut self, value: &LegacyTableStyleOverride) {
@@ -4078,8 +4141,12 @@ impl<'a> DwgObjectWriter<'a> {
                 e.table_style_handle.map(|h| h.value()).unwrap_or(0),
             );
             for row in &e.rows {
-                for cell in &row.cells {
-                    self.write_table_cell_data(cell);
+                for (c, cell) in row.cells.iter().enumerate() {
+                    // AWE (T305): a cell read from the R2010+ layout is
+                    // written with the flat override bits, as AutoCAD does.
+                    let column = e.columns.get(c).and_then(|col| col.style.as_ref());
+                    let cell = self.legacy_table_cell(cell, row.style.as_ref(), column);
+                    self.write_table_cell_data(&cell);
                 }
             }
             self.writer.write_bit(e.legacy_style_override.is_some());
@@ -4269,8 +4336,9 @@ impl<'a> DwgObjectWriter<'a> {
     fn write_ole2frame(&mut self, e: &Ole2Frame) {
         self.entity_preamble(common::OBJ_OLE2FRAME, &e.common);
 
-        // OLE object type (DXF group 71)
-        self.writer.write_bit_short(e.ole_object_type as i16);
+        // OLE object type (DXF group 71). AWE (T290): the value read from the file while it
+        // still maps to `ole_object_type`.
+        self.writer.write_bit_short(e.dwg_object_type_code());
 
         // R2000+: Mode BS (tile mode descriptor)
         if self.version.r2000_plus() {
@@ -4284,8 +4352,9 @@ impl<'a> DwgObjectWriter<'a> {
             self.writer.write_bit_short(mode);
         }
 
-        // Data Length BL + data bytes
-        let data = e.encoded_payload();
+        // Data Length BL + data bytes. AWE (T290): the bytes read from the file while they
+        // still describe this frame (R8).
+        let data = e.payload_bytes();
         self.writer.write_bit_long(data.len() as i32);
         self.writer.write_bytes(&data);
 
@@ -5209,7 +5278,7 @@ impl<'a> DwgObjectWriter<'a> {
         let tail_written = if acds {
             // AC1027+: ACIS data is stored in the AcDsPrototype_1b section.
             // Entity stream writes acis_empty=true with no inline data.
-            self.write_acis_empty(&e.acis_data);
+            self.write_acis_empty(e.point_of_reference, &e.acis_data, &e.wires, &e.silhouettes);
             self.queue_sab_entry(&e.acis_data, e.common.handle);
             false
         } else {
@@ -5240,7 +5309,7 @@ impl<'a> DwgObjectWriter<'a> {
 
         let acds = self.needs_acds_section();
         let tail_written = if acds {
-            self.write_acis_empty(&e.acis_data);
+            self.write_acis_empty(e.point_of_reference, &e.acis_data, &e.wires, &e.silhouettes);
             self.queue_sab_entry(&e.acis_data, e.common.handle);
             false
         } else {
@@ -5270,7 +5339,7 @@ impl<'a> DwgObjectWriter<'a> {
 
         let acds = self.needs_acds_section();
         let tail_written = if acds {
-            self.write_acis_empty(&e.acis_data);
+            self.write_acis_empty(e.point_of_reference, &e.acis_data, &e.wires, &e.silhouettes);
             self.queue_sab_entry(&e.acis_data, e.common.handle);
             false
         } else {
@@ -5368,7 +5437,7 @@ impl<'a> DwgObjectWriter<'a> {
 
         let acds = self.needs_acds_section();
         let tail_written = if acds {
-            self.write_acis_empty(&e.acis_data);
+            self.write_acis_empty(e.point_of_reference, &e.acis_data, &e.wires, &e.silhouettes);
             self.queue_sab_entry(&e.acis_data, e.common.handle);
             false
         } else {
@@ -5531,28 +5600,42 @@ impl<'a> DwgObjectWriter<'a> {
     ///
     /// For R2013 and later, ACIS data lives in the AcDsPrototype_1b section.
     /// The entity stream indicates that modeler geometry is not inline, but its
-    fn write_acis_empty(&mut self, acis: &AcisData) {
+    fn write_acis_empty(
+        &mut self,
+        point: Vector3,
+        acis: &AcisData,
+        wires: &[Wire],
+        silhouettes: &[Silhouette],
+    ) {
         // R2013+ AcDs-backed records no longer carry the legacy leading
         // `acis_empty` bit.  Their first modeler-geometry bit is the
         // wireframe-presence flag.
         //
-        // Only the cache header is kept: no reference point, wires or
-        // silhouettes. An application-built point or wire list here makes
-        // the reference application's console engine reject the whole
-        // drawing, and the display cache is rebuilt from the body anyway.
+        // An application-built point or wire list here makes the reference
+        // application's console engine reject the whole drawing, so a cache
+        // is only written when it came from a DWG record (the reader sets
+        // `wireframe_data_present`; AWE-built and DXF bodies leave it unset).
+        // Such a cache is written back as read (AWE T277): its anchor point,
+        // wires and silhouettes, moved along with the body by transforms.
         self.writer.write_bit(acis.wireframe_data_present);
         if !acis.wireframe_data_present {
             return;
         }
-        self.writer.write_bit(false); // point_present
+        self.writer.write_bit(acis.wireframe_point_present);
+        if acis.wireframe_point_present {
+            self.writer.write_3bit_double(point);
+        }
         self.writer.write_bit_long(acis.wireframe_isolines);
         self.writer.write_bit(acis.wireframe_isoline_present);
         if acis.wireframe_isoline_present {
-            self.writer.write_bit_long(0); // wires
+            self.writer.write_bit_long(wires.len() as i32);
+            for wire in wires {
+                self.write_wire(wire);
+            }
         }
         // The silhouette count is present in every wireframe block,
         // independently of the isoline cache.
-        self.writer.write_bit_long(0);
+        self.write_silhouettes(silhouettes);
         // COMMON_3DSOLID has an extra-modeler-data gate only when the
         // AcDs-backed entity contains a wireframe section.
         self.writer.write_bit(acis.extra_acis_data.is_none());
@@ -5613,9 +5696,20 @@ impl<'a> DwgObjectWriter<'a> {
                 }
             })
             .collect();
-        self.writer.write_bit_long(encrypted.len() as i32);
-        self.writer.write_bytes(&encrypted);
-        self.writer.write_bit_long(0);
+        self.write_sat_blocks(&encrypted);
+    }
+
+    /// AWE (T292b): encrypted SAT text as BL-sized blocks of at most
+    /// [`SAT_BLOCK_SIZE`] bytes, then BL(0). Files the reference CAD
+    /// application writes split the text this way; a body of more than
+    /// 4096 bytes written as one block makes it refuse the whole drawing
+    /// (`ErrorStatus=53`, seen on AC1015 REGION records).
+    fn write_sat_blocks(&mut self, encrypted: &[u8]) {
+        for block in encrypted.chunks(SAT_BLOCK_SIZE) {
+            self.writer.write_bit_long(block.len() as i32);
+            self.writer.write_bytes(block);
+        }
+        self.writer.write_bit_long(0); // terminating empty block
     }
 
     /// Raw R2013+ entity records still depend on the external AcDs section.
@@ -5623,12 +5717,8 @@ impl<'a> DwgObjectWriter<'a> {
         if !self.needs_acds_section() {
             return;
         }
-        let acis = match entity {
-            EntityType::Solid3D(entity) => &entity.acis_data,
-            EntityType::Region(entity) => &entity.acis_data,
-            EntityType::Body(entity) => &entity.acis_data,
-            EntityType::Surface(entity) => &entity.acis_data,
-            _ => return,
+        let Some(acis) = modeler_acis_data(entity) else {
+            return;
         };
         self.queue_sab_entry(acis, entity.common().handle);
     }
@@ -5720,10 +5810,19 @@ impl<'a> DwgObjectWriter<'a> {
     ) -> bool {
         if self.version.r2004_plus() && !acis.is_binary && !acis.sat_data.is_empty() {
             if let Ok(sat) = crate::entities::acis::SatDocument::parse(&acis.sat_data) {
-                let mut binary = acis.clone();
-                binary.is_binary = true;
-                binary.sab_data = self.sab_from_sat(&sat);
-                return self.write_acis_data_impl(point, &binary, wires, silhouettes, inline);
+                // R2004–R2006 store a body read from a file as encrypted SAT
+                // text (modeler version 1): keep that form instead of
+                // re-encoding foreign geometry as SAB (AWE T277). Bodies built
+                // by this library (T244 sheets, primitives) stay on the SAB
+                // path, which the reference application accepts in AC1018.
+                let ours =
+                    sat.header.product_id == crate::entities::acis::SatHeader::new().product_id;
+                if self.version.r2007_plus() || ours {
+                    let mut binary = acis.clone();
+                    binary.is_binary = true;
+                    binary.sab_data = self.sab_from_sat(&sat);
+                    return self.write_acis_data_impl(point, &binary, wires, silhouettes, inline);
+                }
             }
         }
         let has_data = acis.has_data();
@@ -5806,10 +5905,7 @@ impl<'a> DwgObjectWriter<'a> {
                     }
                 }
 
-                // Write as a single block + terminating BL(0)
-                self.writer.write_bit_long(encrypted.len() as i32);
-                self.writer.write_bytes(&encrypted);
-                self.writer.write_bit_long(0); // terminating empty block
+                self.write_sat_blocks(&encrypted);
             }
         }
 
@@ -5880,29 +5976,34 @@ impl<'a> DwgObjectWriter<'a> {
             }
 
             // Silhouettes are independent of the isoline cache.
-            self.writer.write_bit_long(silhouettes.len() as i32);
-            for sil in silhouettes {
-                if self.version.r2010_plus() {
-                    self.writer.write_bit_long_long(sil.viewport_id);
-                } else {
-                    self.writer.write_bit_long(sil.viewport_id as i32);
-                }
-                self.writer.write_3bit_double(sil.target);
-                self.writer.write_3bit_double(sil.view_direction);
-                self.writer.write_3bit_double(sil.up_vector);
-                self.writer.write_bit(sil.is_perspective);
-                let has_wires = sil.has_wires || !sil.wires.is_empty();
-                self.writer.write_bit(has_wires);
-                if !has_wires {
-                    continue;
-                }
-                self.writer.write_bit_long(sil.wires.len() as i32);
-                for wire in &sil.wires {
-                    self.write_wire(wire);
-                }
-            }
+            self.write_silhouettes(silhouettes);
         }
         wireframe_present
+    }
+
+    /// Write the silhouette count and array of a COMMON_3DSOLID wireframe block.
+    fn write_silhouettes(&mut self, silhouettes: &[Silhouette]) {
+        self.writer.write_bit_long(silhouettes.len() as i32);
+        for sil in silhouettes {
+            if self.version.r2010_plus() {
+                self.writer.write_bit_long_long(sil.viewport_id);
+            } else {
+                self.writer.write_bit_long(sil.viewport_id as i32);
+            }
+            self.writer.write_3bit_double(sil.target);
+            self.writer.write_3bit_double(sil.view_direction);
+            self.writer.write_3bit_double(sil.up_vector);
+            self.writer.write_bit(sil.is_perspective);
+            let has_wires = sil.has_wires || !sil.wires.is_empty();
+            self.writer.write_bit(has_wires);
+            if !has_wires {
+                continue;
+            }
+            self.writer.write_bit_long(sil.wires.len() as i32);
+            for wire in &sil.wires {
+                self.write_wire(wire);
+            }
+        }
     }
 
     /// Write a single wire struct (shared by wires and silhouette wires).
@@ -5934,6 +6035,17 @@ impl<'a> DwgObjectWriter<'a> {
             self.writer.write_bit(wire.has_reflection);
             self.writer.write_bit(wire.has_shear);
         }
+    }
+}
+
+/// Modeler body of a 3DSOLID, REGION, BODY or SURFACE entity.
+fn modeler_acis_data(entity: &EntityType) -> Option<&AcisData> {
+    match entity {
+        EntityType::Solid3D(entity) => Some(&entity.acis_data),
+        EntityType::Region(entity) => Some(&entity.acis_data),
+        EntityType::Body(entity) => Some(&entity.acis_data),
+        EntityType::Surface(entity) => Some(&entity.acis_data),
+        _ => None,
     }
 }
 
@@ -6057,8 +6169,8 @@ mod tests {
     // expects, built field by field with a writer of the same version.
 
     use crate::entities::table::{CellContent, CellStyle, TableCell};
-    use crate::io::dwg::DwgVersion;
     use crate::io::dwg::dwg_stream_writers::bit_writer::DwgBitWriter;
+    use crate::io::dwg::DwgVersion;
     use crate::types::Color;
 
     fn cell_main_stream(version: DxfVersion, cell: &TableCell) -> Vec<u8> {
@@ -6091,7 +6203,10 @@ mod tests {
         cell_head(&mut r, 1);
         r.write_variable_text("");
         r.write_bit(false); // no style
-        assert_eq!(cell_main_stream(DxfVersion::AC1015, &cell), r.to_bytes_snapshot());
+        assert_eq!(
+            cell_main_stream(DxfVersion::AC1015, &cell),
+            r.to_bytes_snapshot()
+        );
     }
 
     #[test]
@@ -6102,7 +6217,10 @@ mod tests {
         let mut r = reference(DxfVersion::AC1018);
         cell_head(&mut r, 1);
         r.write_bit(false); // no style, and no text: the reader sees handle 0x55
-        assert_eq!(cell_main_stream(DxfVersion::AC1018, &cell), r.to_bytes_snapshot());
+        assert_eq!(
+            cell_main_stream(DxfVersion::AC1018, &cell),
+            r.to_bytes_snapshot()
+        );
     }
 
     #[test]
@@ -6120,6 +6238,9 @@ mod tests {
         r.write_bit_long(0x08);
         r.write_byte(0); // virtual edge
         r.write_cm_true_color(&Color::Index(5));
-        assert_eq!(cell_main_stream(DxfVersion::AC1015, &cell), r.to_bytes_snapshot());
+        assert_eq!(
+            cell_main_stream(DxfVersion::AC1015, &cell),
+            r.to_bytes_snapshot()
+        );
     }
 }

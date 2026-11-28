@@ -95,7 +95,19 @@ fn assert_geometry(expected: &CadDocument, actual: &CadDocument, handles: [Handl
                 assert_eq!(points(actual), points(expected));
             }
             (EntityType::Polyline2D(expected), EntityType::Polyline2D(actual)) => {
-                assert_eq!(actual.vertices, expected.vertices);
+                // AWE (T273/R4): vertices read back carry their VERTEX handle; one
+                // built in memory has none yet. Compare the geometry.
+                let geometry = |polyline: &Polyline2D| {
+                    polyline
+                        .vertices
+                        .iter()
+                        .map(|vertex| Vertex2D {
+                            handle: Handle::NULL,
+                            ..vertex.clone()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(geometry(actual), geometry(expected));
             }
             (EntityType::Insert(expected), EntityType::Insert(actual)) => {
                 assert_eq!(actual.insert_point, expected.insert_point);

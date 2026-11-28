@@ -55,6 +55,11 @@ pub struct Insert {
     /// to the INSERT/ATTRIB handle chain. Preserve its source handle when the
     /// insert came from a file; newly created inserts leave it unset.
     pub seqend_handle: Option<Handle>,
+    /// AWE (T273/R11): common entity data of the SEQEND read from the file
+    /// (layer, color, linetype, lineweight…). `seqend_handle` stays the source
+    /// of its handle. `None` when built in memory.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub seqend: Option<Box<crate::entities::Seqend>>,
 }
 
 impl Insert {
@@ -83,6 +88,7 @@ impl Insert {
             attributes: Vec::new(),
             view_rep_handle: None,
             seqend_handle: None,
+            seqend: None,
         }
     }
 
@@ -188,6 +194,17 @@ impl Insert {
     /// Corresponds to DXF group code 66.
     pub fn has_attributes(&self) -> bool {
         !self.attributes.is_empty()
+    }
+
+    /// True when the insert is followed by an attribute sequence on save:
+    /// it has attributes, or it was read with a SEQEND of its own.
+    ///
+    /// AWE (T72/S1): AutoCAD keeps the "attributes follow" flag and the
+    /// SEQEND of an INSERT whose attributes were all removed, so such an
+    /// INSERT owns a SEQEND and no ATTRIB. Writers use this, not
+    /// [`has_attributes`](Self::has_attributes), so that SEQEND survives.
+    pub fn attributes_follow(&self) -> bool {
+        self.has_attributes() || self.seqend_handle.is_some_and(|h| !h.is_null())
     }
 
     /// Check if this is an array insert (MINSERT)
@@ -426,6 +443,39 @@ impl Insert {
             }
             insert.view_rep_handle = None;
             insert.seqend_handle = None;
+            insert.seqend = None;
+        }
+        // AWE (T273/R4): child VERTEX/SEQEND records of a clone get new handles.
+        match entity {
+            EntityType::Polyline2D(p) => {
+                for v in &mut p.vertices {
+                    v.handle = Handle::NULL;
+                }
+                p.seqend = None;
+            }
+            EntityType::Polyline3D(p) => {
+                for v in &mut p.vertices {
+                    v.handle = Handle::NULL;
+                }
+                p.seqend = None;
+            }
+            EntityType::PolygonMesh(m) => {
+                for v in &mut m.vertices {
+                    v.common.handle = Handle::NULL;
+                }
+                m.seqend = None;
+            }
+            EntityType::PolyfaceMesh(m) => {
+                for v in &mut m.vertices {
+                    v.common.handle = Handle::NULL;
+                }
+                for f in &mut m.faces {
+                    f.common.handle = Handle::NULL;
+                }
+                m.seqend_handle = None;
+                m.seqend = None;
+            }
+            _ => {}
         }
     }
 

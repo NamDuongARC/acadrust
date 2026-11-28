@@ -1,8 +1,94 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::document::CadDocument;
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
 use crate::objects::*;
 use crate::types::Handle;
 
 use super::DwgObjectWriter;
+
+/// AWE (T72/S3): conversion of associative networks read in the pre-R2013
+/// layout when the drawing is saved as R2013+.
+///
+/// Before R2013 a parameter-based action body (array, surface, annotation,
+/// smart-centre…) owns its action parameters and value parameters. From
+/// R2013 the ACTION owns them (class version 2: `owned_parameters`,
+/// `values`) and the body stores none. Writing the old model in the new
+/// layout leaves the parameters owned by nobody, and AutoCAD 2023 refuses to
+/// open the drawing (c001: two associative rectangular arrays). This mirrors
+/// what AutoCAD writes when it saves the same drawing as 2018: the action
+/// (and its network) at class version 2 with the body's parameters and values,
+/// the parameters owned by the action, the body at version 2, the network's
+/// old owned-action list empty.
+///
+/// AWE (T126/G5): the DXF writer applies the same conversion to DXF AC1027+.
+#[derive(Debug, Default)]
+pub struct AssocUpgrade {
+    /// Action handle -> parameters and values moved from its body.
+    pub(crate) actions: HashMap<Handle, (Vec<Handle>, Vec<AssocValueParam>)>,
+    /// Parameter handle -> its new owner (the action).
+    pub(crate) param_owner: HashMap<Handle, Handle>,
+    /// Action bodies whose parameters moved.
+    pub(crate) bodies: HashSet<Handle>,
+    /// Networks that own an upgraded action.
+    pub(crate) networks: HashSet<Handle>,
+}
+
+fn parameter_body(data: &AssociativeData) -> Option<&AssocParamBasedActionBody> {
+    match data {
+        AssociativeData::SurfaceActionBody(v) => Some(&v.parameter_body),
+        AssociativeData::AnnotationActionBody(v) => Some(&v.annotation.parameter_body),
+        AssociativeData::ArrayActionBody(v) => Some(&v.parameter_body),
+        AssociativeData::ArrayModifyActionBody(v) => Some(&v.body.parameter_body),
+        AssociativeData::SmartCenterActionBody(v) => Some(&v.parameter_body),
+        _ => None,
+    }
+}
+
+impl AssocUpgrade {
+    pub fn build(document: &CadDocument, r2013_plus: bool) -> Self {
+        let mut up = Self::default();
+        if !r2013_plus {
+            return up;
+        }
+        let assoc = |h: &Handle| match document.objects.get(h) {
+            Some(ObjectType::Associative(a)) => Some(a),
+            _ => None,
+        };
+        for (handle, object) in &document.objects {
+            let ObjectType::Associative(a) = object else { continue };
+            let AssociativeData::Action(action) = &a.data else { continue };
+            if action.class_version >= 2 {
+                continue;
+            }
+            let Some(body) = assoc(&action.action_body) else { continue };
+            let Some(pb) = parameter_body(&body.data) else { continue };
+            if pb.dependencies.is_empty() && pb.values.is_empty() {
+                continue;
+            }
+            for p in &pb.dependencies {
+                up.param_owner.insert(*p, *handle);
+            }
+            up.actions
+                .insert(*handle, (pb.dependencies.clone(), pb.values.clone()));
+            up.bodies.insert(action.action_body);
+            if !action.owning_network.is_null() {
+                up.networks.insert(action.owning_network);
+            }
+        }
+        // A network is also the owner of its actions.
+        for (handle, object) in &document.objects {
+            if let ObjectType::Associative(a) = object {
+                if matches!(a.data, AssociativeData::Network(_))
+                    && up.actions.keys().any(|h| assoc(h).is_some_and(|x| x.owner == *handle))
+                {
+                    up.networks.insert(*handle);
+                }
+            }
+        }
+        up
+    }
+}
 
 impl<'a> DwgObjectWriter<'a> {
     fn write_assoc_handle(&mut self, kind: DwgReferenceType, value: Handle) {
@@ -71,7 +157,25 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_assoc_action(&mut self, value: &AssocAction) {
-        self.writer.write_bit_short(value.class_version);
+        self.write_assoc_action_as(value, None, false);
+    }
+
+    /// `moved`: S3 parameters and values moved from the action body;
+    /// `network`: S3 network of an upgraded action (class version 2, no
+    /// parameters of its own).
+    fn write_assoc_action_as(
+        &mut self,
+        value: &AssocAction,
+        moved: Option<&(Vec<Handle>, Vec<AssocValueParam>)>,
+        network: bool,
+    ) {
+        let upgraded = moved.is_some() || network;
+        let class_version = if upgraded {
+            value.class_version.max(2)
+        } else {
+            value.class_version
+        };
+        self.writer.write_bit_short(class_version);
         self.writer.write_bit_long(value.geometry_status);
         self.write_assoc_handle(DwgReferenceType::SoftPointer, value.owning_network);
         self.write_assoc_handle(DwgReferenceType::HardOwnership, value.action_body);
@@ -89,27 +193,42 @@ impl<'a> DwgObjectWriter<'a> {
                 dependency.dependency,
             );
         }
-        if value.class_version > 1 {
+        if class_version > 1 {
+            let (params, values) = match moved {
+                Some((p, v)) => (p.as_slice(), v.as_slice()),
+                None => (value.owned_parameters.as_slice(), value.values.as_slice()),
+            };
             self.writer.write_bit_short(0);
-            self.writer
-                .write_bit_long(value.owned_parameters.len() as i32);
-            self.write_assoc_handles(DwgReferenceType::HardOwnership, &value.owned_parameters);
+            self.writer.write_bit_long(params.len() as i32);
+            self.write_assoc_handles(DwgReferenceType::HardOwnership, params);
             self.writer.write_bit_short(0);
-            self.writer.write_bit_long(value.values.len() as i32);
-            self.write_assoc_values(&value.values);
+            self.writer.write_bit_long(values.len() as i32);
+            self.write_assoc_values(values);
         }
     }
 
     fn write_assoc_action_param(&mut self, value: &AssocActionParam) {
-        self.writer.write_bit_short(value.is_r2013);
-        if self.version.r2013_plus(self.dxf_version) {
+        // AWE (T72/S3): a parameter moved from a pre-R2013 body to its action
+        // gets the flag AutoCAD writes for it (1); others keep their value.
+        let r2013 = self.version.r2013_plus(self.dxf_version);
+        self.writer.write_bit_short(if self.assoc_upgrading_param {
+            value.is_r2013.max(1)
+        } else {
+            value.is_r2013
+        });
+        if r2013 {
             self.writer.write_bit_long(value.version);
         }
         self.writer.write_variable_text(&value.name);
     }
 
     fn write_assoc_action_body(&mut self, value: &AssocActionBody) {
-        self.writer.write_bit_long(value.version);
+        // AWE (T72/S3): AutoCAD writes version 2 for a body upgraded to R2013+.
+        self.writer.write_bit_long(if self.assoc_upgrading_body {
+            value.version.max(2)
+        } else {
+            value.version
+        });
     }
 
     fn write_assoc_parameter_body(&mut self, value: &AssocParamBasedActionBody) {
@@ -743,6 +862,15 @@ impl<'a> DwgObjectWriter<'a> {
             .or_else(|| self.document.classes.get_by_name(&prefixed))
             .map(|class| class.class_number)
             .unwrap_or(500);
+        // AWE (T72/S3): an action parameter moved to its action is owned by it.
+        let upgrade = self.assoc_upgrade.clone();
+        let owner = upgrade
+            .param_owner
+            .get(&object.handle)
+            .copied()
+            .unwrap_or(object.owner);
+        self.assoc_upgrading_body = upgrade.bodies.contains(&object.handle);
+        self.assoc_upgrading_param = upgrade.param_owner.contains_key(&object.handle);
         if matches!(&object.data, AssociativeData::ViewRepActionBody(_)) {
             self.write_common_non_entity_data_relative_owner(
                 type_code,
@@ -755,7 +883,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.write_common_non_entity_data(
                 type_code,
                 object.handle,
-                object.owner,
+                owner,
                 &object.reactors,
                 &object.xdictionary_handle,
             );
@@ -786,13 +914,21 @@ impl<'a> DwgObjectWriter<'a> {
                 } else {
                     self.writer
                         .write_variable_text(subent.resolved_class_name());
+                    // AWE (T319): the class fields follow the name before
+                    // R2013 as well (see `read_persistent_subent`).
+                    for item in &subent.values {
+                        self.writer.write_bit_long(*item);
+                    }
                 }
                 self.writer.write_bit(subent.dependent_on_compound_object);
             }
             AssociativeData::SurfaceActionBody(value) => self.write_assoc_surface(value),
-            AssociativeData::Action(value) => self.write_assoc_action(value),
+            AssociativeData::Action(value) => {
+                self.write_assoc_action_as(value, upgrade.actions.get(&object.handle), false)
+            }
             AssociativeData::Network(value) => {
-                self.write_assoc_action(&value.action);
+                let network = upgrade.networks.contains(&object.handle);
+                self.write_assoc_action_as(&value.action, None, network);
                 self.writer.write_bit_short(value.network_version);
                 self.writer.write_bit_long(value.network_action_index);
                 self.writer.write_bit_long(value.actions.len() as i32);
@@ -807,8 +943,10 @@ impl<'a> DwgObjectWriter<'a> {
                         action.dependency,
                     );
                 }
-                self.writer.write_bit_long(value.owned_actions.len() as i32);
-                self.write_assoc_handles(DwgReferenceType::SoftPointer, &value.owned_actions);
+                // AWE (T72/S3): AutoCAD empties this list on the upgrade.
+                let owned: &[Handle] = if network { &[] } else { &value.owned_actions };
+                self.writer.write_bit_long(owned.len() as i32);
+                self.write_assoc_handles(DwgReferenceType::SoftPointer, owned);
             }
             AssociativeData::AnnotationActionBody(value) => self.write_assoc_annotation(value),
             AssociativeData::PersSubentManager(value) => {
@@ -1030,6 +1168,8 @@ impl<'a> DwgObjectWriter<'a> {
                 self.writer.write_byte(value.flag);
             }
         }
+        self.assoc_upgrading_body = false;
+        self.assoc_upgrading_param = false;
         self.register_object(object.handle);
     }
 }

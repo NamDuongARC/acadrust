@@ -196,6 +196,8 @@ impl<'a> SemanticInventoryV1<'a> {
             xdic_by_handle,
             reactors_by_handle,
             block_entity_handles: _,
+            unlisted_records: _,
+            dimstyle_control_lists: _,
             dwg_source_version,
             preview,
             acis_sab_handles: _,

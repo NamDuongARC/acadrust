@@ -28,11 +28,25 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_bit_long(value.node_id);
     }
 
+    /// Version of an `AcDbBlockElement` as written for the target release.
+    /// AutoCAD 2023 writes elements as 33/228 in a 2018 DWG and as 25/104 in
+    /// a 2004 DWG (the evaluation expression stays 33/228 in both), so an
+    /// element made for 2018 is written with the 2004 version when saving
+    /// R2004 or older. Any other version is written as stored.
+    pub(super) fn block_element_version(&self, major: i32, minor: i32) -> (i32, i32) {
+        if (major, minor) == (33, 228) && self.dxf_version <= crate::types::DxfVersion::AC1018 {
+            (25, 104)
+        } else {
+            (major, minor)
+        }
+    }
+
     fn write_dynamic_element(&mut self, value: &BlockElement) {
         self.write_dynamic_eval(&value.eval);
         self.writer.write_variable_text(&value.name);
-        self.writer.write_bit_long(value.major);
-        self.writer.write_bit_long(value.minor);
+        let (major, minor) = self.block_element_version(value.major, value.minor);
+        self.writer.write_bit_long(major);
+        self.writer.write_bit_long(minor);
         self.writer.write_bit_long(value.eed_1071);
     }
 
@@ -731,6 +745,17 @@ mod ownership_tests {
         types::{DxfVersion, Handle},
         CadDocument,
     };
+
+    #[test]
+    fn block_element_version_follows_the_target_release() {
+        let old = CadDocument::with_version(DxfVersion::AC1018);
+        let writer = DwgObjectWriter::new(&old).unwrap();
+        assert_eq!(writer.block_element_version(33, 228), (25, 104));
+        assert_eq!(writer.block_element_version(25, 104), (25, 104));
+        let new = CadDocument::with_version(DxfVersion::AC1032);
+        let writer = DwgObjectWriter::new(&new).unwrap();
+        assert_eq!(writer.block_element_version(33, 228), (33, 228));
+    }
 
     #[test]
     fn evaluation_graph_owns_its_expression_in_the_handle_stream() {

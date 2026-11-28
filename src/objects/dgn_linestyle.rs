@@ -82,6 +82,25 @@ impl DgnLineStyleObject {
     }
 }
 
+/// Whether a DXF class name is one of the DGN line-style object records
+/// (`LSDEFINITION` and the `LS*COMPONENT` classes) the DWG reader decodes.
+///
+/// AWE (T292): the reader models only part of these records (an
+/// `LSDEFINITION` decodes to values AutoCAD never wrote), so the DWG reader
+/// keeps their source bytes and a save to the same version copies them
+/// verbatim while the object is unchanged.
+pub fn is_dgn_line_style_object_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "LSDEFINITION"
+            | "LSSYMBOLCOMPONENT"
+            | "LSCOMPOUNDCOMPONENT"
+            | "LSSTROKEPATTERNCOMPONENT"
+            | "LSPOINTCOMPONENT"
+            | "LSINTERNALCOMPONENT"
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DgnLsComponentType {

@@ -270,3 +270,62 @@ fn damaged_dxf_ole_chunks_do_not_panic() {
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].encoded_payload(), vec![0x0A, 0x0B, 0xC0, 0xFF, 0xEE]);
 }
+
+/// AWE (T290, R8): what the DWG record holds comes back as read on every rewrite: the first BS
+/// (here 0, which `ole_object_type` can only keep as Embedded), mode 2, the last byte (DXF 73)
+/// 2, and the data bytes even where re-encoding the decoded wrapper is not byte-exact (the
+/// derived upper-right corner has its own Z).
+#[test]
+fn t290_dwg_rewrite_keeps_record_fields_and_data_bytes() {
+    let mut blob = 0x0080u16.to_le_bytes().to_vec();
+    for corner in [
+        [10.0f64, 40.0, 0.0],
+        [70.0, 40.0, 0.25],
+        [70.0, 5.0, 0.0],
+        [10.0, 5.0, 0.0],
+    ] {
+        for value in corner {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    blob.extend_from_slice(&pattern(300, 7));
+    let (storage, envelope, upper_left, lower_right) = Ole2Frame::decode_payload(&blob);
+    let mut ole = Ole2Frame::new();
+    ole.storage = storage;
+    ole.envelope = envelope;
+    ole.upper_left_corner = upper_left;
+    ole.lower_right_corner = lower_right;
+    ole.ole_object_type = OleObjectType::from_i16(0);
+    ole.dwg_object_type = Some(0);
+    ole.dwg_mode = 2;
+    ole.lock_aspect = 2;
+    ole.source_payload = Some(std::sync::Arc::new(blob.clone()));
+    assert_ne!(ole.encoded_payload(), blob, "the fixture is not canonical");
+
+    for version in [DxfVersion::AC1018, DxfVersion::AC1032] {
+        let mut doc = CadDocument::with_version(version);
+        let h = doc
+            .add_entity(EntityType::Ole2Frame(Box::new(ole.clone())))
+            .unwrap();
+        let mut current = doc;
+        // Write and read back twice: the first pass encodes the new frame, the second writes
+        // the frame as read (verbatim record or re-encoded).
+        for pass in 0..2 {
+            let bytes = DwgWriter::write_to_vec(&current).unwrap();
+            current = DwgReader::from_stream(Cursor::new(bytes)).read().unwrap();
+            let Some(EntityType::Ole2Frame(b)) = current.get_entity(h) else {
+                panic!("{version:?} pass {pass}: OLE2FRAME lost")
+            };
+            assert_eq!(b.dwg_object_type, Some(0), "{version:?} pass {pass}");
+            assert_eq!(b.dwg_mode, 2, "{version:?} pass {pass}");
+            assert!(!b.is_paper_space, "{version:?} pass {pass}");
+            assert_eq!(b.lock_aspect, 2, "{version:?} pass {pass}: DXF 73");
+            assert_eq!(
+                b.source_payload.as_deref(),
+                Some(&blob),
+                "{version:?} pass {pass}: data bytes"
+            );
+            assert_eq!(b.payload_bytes().as_ref(), blob.as_slice());
+        }
+    }
+}

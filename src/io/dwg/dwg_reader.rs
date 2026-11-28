@@ -624,9 +624,12 @@ fn acds_apply(entity: &mut crate::entities::EntityType, blob: Vec<u8>) -> bool {
         EntityType::Solid3D(s) => {
             acds_fill(&mut s.acis_data, blob);
             // The inline wireframe anchor (bbox centre) is the preferred
-            // reference point; fall back to the SAB placement translation
-            // only when the file carried none.
-            if s.point_of_reference == crate::types::Vector3::ZERO {
+            // reference point, even when it is the origin (AWE T277); fall
+            // back to the SAB placement translation only when the file
+            // carried none.
+            if !s.acis_data.wireframe_point_present
+                && s.point_of_reference == crate::types::Vector3::ZERO
+            {
                 if let Some(p) = s
                     .acis_data
                     .geometry_centre()
@@ -640,9 +643,12 @@ fn acds_apply(entity: &mut crate::entities::EntityType, blob: Vec<u8>) -> bool {
         EntityType::Region(r) => {
             acds_fill(&mut r.acis_data, blob);
             // The inline wireframe anchor (bbox centre) is the preferred
-            // reference point; fall back to the SAB placement translation
-            // only when the file carried none.
-            if r.point_of_reference == crate::types::Vector3::ZERO {
+            // reference point, even when it is the origin (AWE T277); fall
+            // back to the SAB placement translation only when the file
+            // carried none.
+            if !r.acis_data.wireframe_point_present
+                && r.point_of_reference == crate::types::Vector3::ZERO
+            {
                 if let Some(p) = r
                     .acis_data
                     .geometry_centre()
@@ -656,9 +662,12 @@ fn acds_apply(entity: &mut crate::entities::EntityType, blob: Vec<u8>) -> bool {
         EntityType::Body(b) => {
             acds_fill(&mut b.acis_data, blob);
             // The inline wireframe anchor (bbox centre) is the preferred
-            // reference point; fall back to the SAB placement translation
-            // only when the file carried none.
-            if b.point_of_reference == crate::types::Vector3::ZERO {
+            // reference point, even when it is the origin (AWE T277); fall
+            // back to the SAB placement translation only when the file
+            // carried none.
+            if !b.acis_data.wireframe_point_present
+                && b.point_of_reference == crate::types::Vector3::ZERO
+            {
                 if let Some(p) = b
                     .acis_data
                     .geometry_centre()
@@ -687,13 +696,31 @@ fn attach_acds_record_blobs(
     document.acis_sab_handles.clear();
     let mut attached = 0usize;
     for (h, blob) in record_blobs {
-        if let Some(entity) = document.get_entity_mut(crate::Handle::new(h)) {
-            if acds_apply(entity, blob) {
-                attached += 1;
-            }
+        if acds_apply_keep_raw(document, crate::Handle::new(h), blob) {
+            attached += 1;
         }
     }
     attached
+}
+
+/// Attach one AcDs blob to the entity `handle` without dropping its verbatim
+/// source record (AWE T277). The blob lives outside the entity record, so the
+/// record bytes still describe the entity exactly; keeping them lets an
+/// unchanged REGION/3DSOLID/BODY be written back byte for byte.
+fn acds_apply_keep_raw(
+    document: &mut crate::document::CadDocument,
+    handle: crate::Handle,
+    blob: Vec<u8>,
+) -> bool {
+    let raw = document
+        .get_entity(handle)
+        .and_then(|entity| entity.common().raw_record.clone());
+    let Some(entity) = document.get_entity_mut(handle) else {
+        return false;
+    };
+    let applied = acds_apply(entity, blob);
+    entity.common_mut().raw_record = raw;
+    applied
 }
 
 /// Attach order-extracted AcDs SAB blobs when no record table is parseable: pair
@@ -710,10 +737,8 @@ fn attach_acds_sab_blobs(
     if !ordered.is_empty() {
         let mut attached = 0usize;
         for (handle, blob) in ordered.into_iter().zip(blobs.into_iter()) {
-            if let Some(entity) = document.get_entity_mut(handle) {
-                if acds_apply(entity, blob) {
-                    attached += 1;
-                }
+            if acds_apply_keep_raw(document, handle, blob) {
+                attached += 1;
             }
         }
         return attached;
@@ -722,7 +747,9 @@ fn attach_acds_sab_blobs(
     // Fallback B: positional attach in document order.
     let mut it = blobs.into_iter();
     let mut attached = 0usize;
-    for entity in document.entities_mut() {
+    // Blobs only fill modeler data held outside the entity records, so the
+    // verbatim source records stay valid (AWE T277).
+    for entity in document.entities_mut_keep_raw() {
         // Only consume a blob for ACIS-backed entities, in document order.
         if matches!(
             entity,
@@ -1492,7 +1519,14 @@ impl<R: Read + Seek> DwgReader<R> {
                         skipped_source_records = build_outcome.skipped_records;
                         if !failsafe && skipped_source_records != 0 {
                             return Err(DxfError::Parse(build_outcome.diagnostics.iter()
-                                .find(|diagnostic| diagnostic.code != "auxiliary-object-preserved")
+                                // AWE (T276): skip the warnings for records that were kept.
+                                .find(|diagnostic| !matches!(
+                                    diagnostic.code.as_str(),
+                                    "auxiliary-object-preserved"
+                                        | "custom-object-preserved"
+                                        | "unlisted-record-unreadable"
+                                        | "legacy-vx-record-ignored"
+                                ))
                                 .map(|diagnostic| diagnostic.message.clone())
                                 .unwrap_or_else(|| "Invalid DWG object records".to_string())));
                         }
@@ -1655,6 +1689,13 @@ impl<R: Read + Seek> DwgReader<R> {
         let pre_r2004 = crate::io::dwg::dwg_version::DwgVersion::from_dxf_version(dxf_version)
             .map(|v| !v.r2004_plus())
             .unwrap_or(false);
+        // AWE (T140/V1): before R2007 the lock position of ATTDEF/ATTRIB is
+        // `AcDbAttr` EED, not a field of the record.
+        if crate::io::dwg::dwg_version::DwgVersion::from_dxf_version(dxf_version)
+            .is_ok_and(|v| !v.r2007_plus())
+        {
+            crate::io::attribute_lock::recover(&mut document);
+        }
         if pre_r2004 {
             recover_roundtrip_gradients(&mut document);
             // Pre-R2004 stores an MTEXT background fill as round-trip EED

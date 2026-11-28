@@ -124,6 +124,9 @@ pub struct InsertData {
     pub rotation: f64,
     pub normal: Vector3,
     pub has_attribs: bool,
+    /// AWE (T295): R2004+ owned ATTRIB count (0 without ATTRIBs and before
+    /// R2004). The handles follow the block handle in the handle stream.
+    pub owned_count: i32,
     pub block_handle: u64,
 }
 
@@ -1165,6 +1168,13 @@ pub fn read_insert(reader: &mut DwgMergedReader, version: DwgVersion) -> InsertD
     let rotation = reader.read_bit_double();
     let normal = reader.read_3bit_double();
     let has_attribs = reader.read_bit();
+    // AWE (T295): R2004+ stores the owned ATTRIB count after the flag (before
+    // the MINSERT array data); it was skipped, so the ATTRIB order was lost.
+    let owned_count = if has_attribs && version.r2004_plus() {
+        reader.read_bit_long()
+    } else {
+        0
+    };
     let block_handle = reader.read_handle();
 
     InsertData {
@@ -1175,6 +1185,7 @@ pub fn read_insert(reader: &mut DwgMergedReader, version: DwgVersion) -> InsertD
         rotation,
         normal,
         has_attribs,
+        owned_count,
         block_handle,
     }
 }
@@ -2287,6 +2298,9 @@ pub struct Ole2FrameData {
     /// Frame corners decoded from the OLE data blob (see `ole2frame_corners`).
     pub upper_left: Vector3,
     pub lower_right: Vector3,
+    /// AWE (T290): the OLE data bytes as stored, kept so an untouched frame is written back
+    /// byte for byte (`Ole2Frame::source_payload`).
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -4297,6 +4311,7 @@ pub fn read_ole2frame(reader: &mut DwgMergedReader, version: DwgVersion) -> Ole2
         lock_aspect,
         upper_left,
         lower_right,
+        data,
     }
 }
 

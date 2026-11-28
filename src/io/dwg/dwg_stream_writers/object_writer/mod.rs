@@ -25,6 +25,7 @@ pub mod entities;
 pub mod field;
 mod native_architecture;
 pub mod objects;
+mod raw_proxy;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -122,6 +123,30 @@ fn dwg_block_name<'a>(
     &record.name
 }
 
+/// Name written in a BLOCK_HEADER record.
+///
+/// AWE (T274/R13): the reference program numbers every paper-space record but
+/// the active one itself when it opens the file, appending the ordinal to the
+/// stored name, so a record stored as `*Paper_Space0` came back as
+/// `*Paper_Space00`. Its own files store the bare `*Paper_Space` in the record
+/// and keep the suffix on the BLOCK begin marker, which is what the reader
+/// recovers the name from (see `dwg_document_builder`). The marker keeps
+/// [`dwg_block_name`].
+fn dwg_block_record_name<'a>(
+    document: &'a CadDocument,
+    record: &'a BlockRecord,
+    active: Handle,
+) -> &'a str {
+    const BASE: &str = "*Paper_Space";
+    if record.is_paper_space() && record.handle != active {
+        let suffix = &record.name[BASE.len()..];
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return &record.name[..BASE.len()];
+        }
+    }
+    dwg_block_name(document, record, active)
+}
+
 // ── Public struct ───────────────────────────────────────────────────
 
 /// Writes all DWG object records (entities + table entries + objects)
@@ -192,6 +217,15 @@ pub struct DwgObjectWriter<'a> {
     /// the owner up among the block records for every entity made writing a drawing with many
     /// blocks quadratic.
     pub(super) entity_modes: std::sync::Arc<std::collections::HashMap<Handle, u8>>,
+    /// AWE (T72/S3): associative networks to convert from the pre-R2013 layout
+    /// on an R2013+ save (see `associative::AssocUpgrade`).
+    pub(super) assoc_upgrade: std::sync::Arc<associative::AssocUpgrade>,
+    /// Set while the associative object being written is an action body whose
+    /// parameters moved to its action (S3).
+    pub(super) assoc_upgrading_body: bool,
+    /// Set while the associative object being written is an action parameter
+    /// moved to its action (S3).
+    pub(super) assoc_upgrading_param: bool,
 }
 
 struct ParallelEntityBatch {
@@ -337,6 +371,12 @@ impl<'a> DwgObjectWriter<'a> {
                 document,
                 paper_space_block_handle(document),
             )),
+            assoc_upgrade: std::sync::Arc::new(associative::AssocUpgrade::build(
+                document,
+                version.r2013_plus(dxf_version),
+            )),
+            assoc_upgrading_body: false,
+            assoc_upgrading_param: false,
         })
     }
 
@@ -587,6 +627,9 @@ impl<'a> DwgObjectWriter<'a> {
         // ── Drain object queue ──────────────────────────────────
         self.write_objects();
 
+        // ── AWE (T276): unlisted records kept only as source bytes ──
+        self.write_unlisted_raw_records();
+
         (
             self.output,
             self.handle_map,
@@ -660,11 +703,18 @@ impl<'a> DwgObjectWriter<'a> {
         // Owner is always 0 for table controls (owned by header)
         self.write_common_non_entity_data(type_code, table_handle, Handle::NULL, &[], &None);
 
+        // AWE (T276): records the source control did not list stay unlisted.
+        let entry_handles: Vec<Handle> = entry_handles
+            .iter()
+            .copied()
+            .filter(|h| !self.document.is_unlisted_record(*h))
+            .collect();
+
         // Entry count
         self.writer.write_bit_long(entry_handles.len() as i32);
 
         // Entry handles (soft ownership)
-        for h in entry_handles {
+        for h in &entry_handles {
             self.writer
                 .write_handle(DwgReferenceType::SoftOwnership, h.value());
         }
@@ -693,7 +743,8 @@ impl<'a> DwgObjectWriter<'a> {
         for br in self.document.block_records.iter() {
             if br.name.eq_ignore_ascii_case("*Model_Space") {
                 ms_handle = br.handle;
-            } else if br.handle != ps_handle {
+            } else if br.handle != ps_handle && !self.document.is_unlisted_record(br.handle) {
+                // AWE (T276): an unlisted block record is written but not listed.
                 regular.push(br.handle);
             }
         }
@@ -745,7 +796,8 @@ impl<'a> DwgObjectWriter<'a> {
                 byblock_handle = lt.handle;
             } else if lt.name.eq_ignore_ascii_case("ByLayer") {
                 bylayer_handle = lt.handle;
-            } else {
+            } else if !self.document.is_unlisted_record(lt.handle) {
+                // AWE (T276): an unlisted linetype is written but not listed.
                 regular.push(lt.handle);
             }
         }
@@ -767,7 +819,14 @@ impl<'a> DwgObjectWriter<'a> {
     /// DIMSTYLE_CONTROL — special: has an extra undocumented byte in R2000+.
     fn write_dimstyle_control(&mut self) {
         let table_handle = self.document.dim_styles.handle();
-        let handles: Vec<Handle> = self.document.dim_styles.iter().map(|d| d.handle).collect();
+        // AWE (T276): an unlisted dimension style is written but not listed.
+        let handles: Vec<Handle> = self
+            .document
+            .dim_styles
+            .iter()
+            .map(|d| d.handle)
+            .filter(|h| !self.document.is_unlisted_record(*h))
+            .collect();
 
         self.write_common_non_entity_data(
             common::OBJ_DIMSTYLE_CONTROL,
@@ -777,17 +836,29 @@ impl<'a> DwgObjectWriter<'a> {
             &None,
         );
 
-        self.writer.write_bit_long(handles.len() as i32);
-
-        // Undocumented byte in R2000+
-        if self.version.r2000_plus() {
-            self.writer.write_byte(0);
-        }
-
-        for h in &handles {
-            self.writer
-                .write_handle(DwgReferenceType::SoftOwnership, h.value());
-        }
+        // AWE (T304): R15 — the source 71/340 list as read, without styles
+        // gone since, plus the styles the source did not have. A drawing not
+        // read from a DWG lists every style (T274). AWE (T326): an R13/R14
+        // source reads as an empty list, so only styles added since are listed.
+        let listed: Vec<Handle> = match &self.document.dimstyle_control_lists {
+            Some((source_listed, source_entries)) => {
+                let live: HashSet<Handle> = handles.iter().copied().collect();
+                let known: HashSet<Handle> = source_entries.iter().copied().collect();
+                let mut listed: Vec<Handle> = source_listed
+                    .iter()
+                    .copied()
+                    .filter(|h| live.contains(h))
+                    .collect();
+                for h in &handles {
+                    if !known.contains(h) && !listed.contains(h) {
+                        listed.push(*h);
+                    }
+                }
+                listed
+            }
+            None => handles.clone(),
+        };
+        write_dimstyle_control_body(&mut self.writer, self.version, &handles, &listed);
 
         self.register_object(table_handle);
     }
@@ -865,19 +936,29 @@ impl<'a> DwgObjectWriter<'a> {
 
     fn write_layer(&mut self, layer: &crate::tables::Layer) {
         let transparency_app = self.document.app_ids.get("AcCmTransparency");
-        let had_transparency_eed = self
+        let existing_transparency = self
             .existing_xdata_values(layer.handle, "AcCmTransparency")
-            .is_some_and(|values| {
-                values
-                    .iter()
-                    .any(|value| matches!(value, crate::xdata::XDataValue::Integer32(_)))
+            .and_then(|values| {
+                values.iter().find_map(|value| match value {
+                    crate::xdata::XDataValue::Integer32(raw) => Some(*raw),
+                    _ => None,
+                })
             });
+        let had_transparency_eed = existing_transparency.is_some();
+        // AWE (T274/R14): EED read from the file that still says what the
+        // layer holds is kept as it is. Re-encoding it turned a packed 0
+        // (opaque) into 0x020000FF, the same opacity written another way.
+        let transparency_unchanged = existing_transparency.is_some_and(|raw| {
+            crate::types::Transparency::from_layer_alpha_value(raw as u32)
+                == Some(layer.transparency)
+        });
         let transparency_eed = transparency_app.and_then(|app| {
-            (!layer.transparency.is_opaque() || had_transparency_eed).then(|| {
-                let mut bytes = vec![71];
-                bytes.extend_from_slice(&layer.transparency.to_dxf_value().to_le_bytes());
-                (app.handle.value(), bytes)
-            })
+            ((!layer.transparency.is_opaque() || had_transparency_eed) && !transparency_unchanged)
+                .then(|| {
+                    let mut bytes = vec![71];
+                    bytes.extend_from_slice(&layer.transparency.to_dxf_value().to_le_bytes());
+                    (app.handle.value(), bytes)
+                })
         });
         // A description is stored the same way, under its own application,
         // as two strings of which the second is the text. Encoded through the
@@ -888,18 +969,29 @@ impl<'a> DwgObjectWriter<'a> {
             .app_ids
             .get(crate::tables::layer::LAYER_DESCRIPTION_APP)
             .and_then(|app| {
-                let had_description = self
+                let existing: Vec<String> = self
                     .existing_xdata_values(
                         layer.handle,
                         crate::tables::layer::LAYER_DESCRIPTION_APP,
                     )
-                    .is_some_and(|values| {
+                    .map(|values| {
                         values
-                            .iter()
-                            .filter(|value| matches!(value, crate::xdata::XDataValue::String(_)))
-                            .count()
-                            >= 2
-                    });
+                            .into_iter()
+                            .filter_map(|value| match value {
+                                crate::xdata::XDataValue::String(text) => Some(text),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let had_description = existing.len() >= 2;
+                // AWE (T274/R14): an unchanged description keeps the EED as
+                // read; a changed one keeps the first string of the file
+                // (it was written back empty).
+                if had_description && existing[1] == layer.description {
+                    return None;
+                }
+                let first = existing.first().cloned().unwrap_or_default();
                 (!layer.description.is_empty() || had_description).then(|| {
                     let code_page = crate::io::dxf::code_page::dwg_code_page_index(
                         &self.document.header.code_page,
@@ -907,7 +999,7 @@ impl<'a> DwgObjectWriter<'a> {
                     let encoding =
                         crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
                     let values = [
-                        crate::xdata::XDataValue::String(String::new()),
+                        crate::xdata::XDataValue::String(first),
                         crate::xdata::XDataValue::String(layer.description.clone()),
                     ];
                     let bytes = crate::io::dwg::eed_codec::encode_values_with_encoding(
@@ -1991,6 +2083,25 @@ impl<'a> DwgObjectWriter<'a> {
             .map(|br| br.clone())
             .collect();
 
+        // AWE (T276): entities the source holds without any block record
+        // listing them. They are written as they were (same owner handle) but
+        // never added to a block header's entity list, so the save neither
+        // drops them (E4) nor makes them live (E3).
+        let mut unlisted_by_owner: std::collections::BTreeMap<u64, Vec<Handle>> =
+            std::collections::BTreeMap::new();
+        for handle in self.document.unlisted_records() {
+            if let Some(&idx) = self.document.entity_index.get(&handle) {
+                let owner = self.document.entities[idx].common().owner_handle;
+                unlisted_by_owner
+                    .entry(owner.value())
+                    .or_default()
+                    .push(handle);
+            }
+        }
+        for handles in unlisted_by_owner.values_mut() {
+            handles.sort_unstable_by_key(|handle| handle.value());
+        }
+
         for br in &block_records {
             // An xref block record references an external drawing: its contents
             // live in that file, not here. Some hosts merge the resolved xref
@@ -2119,7 +2230,55 @@ impl<'a> DwgObjectWriter<'a> {
             self.prev_handle = None;
             self.next_handle = None;
 
+            // AWE (T276): unlisted entities owned by this record, outside its
+            // entity list and (pre-R2004) outside its prev/next chain. An xref
+            // record writes no contents, as above.
+            if let Some(unlisted) = unlisted_by_owner.remove(&br.handle.value()) {
+                if !is_xref {
+                    self.write_unlisted_entities(&unlisted);
+                }
+            }
+
             self.write_block_end(br);
+        }
+
+        // AWE (T276): unlisted entities whose owner is not a block record
+        // (e.g. an erased block) keep their owner handle as in the source.
+        let rest: Vec<Handle> = unlisted_by_owner.into_values().flatten().collect();
+        self.write_unlisted_entities(&rest);
+    }
+
+    /// AWE (T276): re-emit the records the reader could only keep as source
+    /// bytes: table records their control does not list and that AWE cannot
+    /// decode (E8). They are written verbatim on a same-version save and left
+    /// out on a version change, which AutoCAD never noticed: nothing lists them.
+    fn write_unlisted_raw_records(&mut self) {
+        let mut handles: Vec<Handle> = self
+            .document
+            .unlisted_records()
+            .filter(|handle| !self.registered_handles.contains(&handle.value()))
+            .filter(|handle| self.document.raw_records.contains_key(&handle.value()))
+            .collect();
+        handles.sort_unstable_by_key(|handle| handle.value());
+        for handle in handles {
+            let Some((_, raw)) = self.document.raw_records.get(&handle.value()) else {
+                continue;
+            };
+            if self.raw_passthrough_compatible(Some(raw.version)) {
+                let raw = raw.clone();
+                self.register_raw_object(handle, &raw.data, raw.handle_bits);
+            }
+        }
+    }
+
+    /// AWE (T276): write entities that no block header lists, unlinked.
+    fn write_unlisted_entities(&mut self, handles: &[Handle]) {
+        self.prev_handle = None;
+        self.next_handle = None;
+        for handle in handles {
+            if let Some(&idx) = self.document.entity_index.get(handle) {
+                self.write_entity(&self.document.entities[idx]);
+            }
         }
     }
 
@@ -2171,6 +2330,9 @@ impl<'a> DwgObjectWriter<'a> {
             entity_modes: self.entity_modes.clone(),
             owner_overrides: std::collections::HashMap::new(),
             linetype_handles: std::collections::HashMap::new(),
+            assoc_upgrade: self.assoc_upgrade.clone(),
+            assoc_upgrading_body: false,
+            assoc_upgrading_param: false,
         };
         for handle in handles {
             if let Some(&idx) = worker.document.entity_index.get(handle) {
@@ -2238,8 +2400,9 @@ impl<'a> DwgObjectWriter<'a> {
             extra,
         );
 
-        // Paper-space names stay unique; anonymous names use their native base.
-        let dwg_name = dwg_block_name(self.document, record, self.paper_space_block_handle);
+        // Paper-space records use the bare base name; anonymous names use
+        // their native base.
+        let dwg_name = dwg_block_record_name(self.document, record, self.paper_space_block_handle);
         self.writer.write_variable_text(dwg_name);
         // Xref dependant
         self.write_xref_dependant_bit();
@@ -2459,6 +2622,23 @@ impl<'a> DwgObjectWriter<'a> {
 
     /// Write ENDBLK entity (block end).
     fn write_block_end(&mut self, record: &BlockRecord) {
+        // AWE (T304): the source ends this block on an ordinary entity that no
+        // block lists (c009: *Model_Space's ENDBLK handle names an INSERT). The
+        // entity was just written as an unlisted record of this block; the
+        // header keeps pointing at it, as in the source, and no ENDBLK is made
+        // up under the same handle.
+        if !record.block_end_handle.is_null()
+            && self.document.is_unlisted_record(record.block_end_handle)
+            && self
+                .registered_handles
+                .contains(&record.block_end_handle.value())
+            && self
+                .document
+                .get_entity(record.block_end_handle)
+                .is_some_and(|entity| !matches!(entity, EntityType::BlockEnd(_)))
+        {
+            return;
+        }
         let block_end = if !record.block_end_handle.is_null() {
             self.document
                 .entity_index
@@ -2692,12 +2872,64 @@ impl<'a> DwgObjectWriter<'a> {
     }
 }
 
+/// DIMSTYLE_CONTROL body after the common data: BL entry count, R2000+ RC
+/// count of a hard-pointer list, the soft-owned entries, then that list.
+///
+/// AWE (T274/R15): DXF shows the list as the TABLE's 71/340 groups, and the
+/// reference program lists every style there. It was written as 0, so the
+/// list came back empty. A count beyond one byte keeps the old empty list.
+///
+/// AWE (T304): `listed` is that list, given apart from the entries: AutoCAD
+/// files list only some styles there, in their own order.
+pub(crate) fn write_dimstyle_control_body(
+    writer: &mut DwgMergedWriter,
+    version: DwgVersion,
+    handles: &[Handle],
+    listed: &[Handle],
+) {
+    writer.write_bit_long(handles.len() as i32);
+    let listed: &[Handle] = if version.r2000_plus() && listed.len() <= u8::MAX as usize {
+        listed
+    } else {
+        &[]
+    };
+    if version.r2000_plus() {
+        writer.write_byte(listed.len() as u8);
+    }
+    for h in handles {
+        writer.write_handle(DwgReferenceType::SoftOwnership, h.value());
+    }
+    for h in listed {
+        writer.write_handle(DwgReferenceType::HardPointer, h.value());
+    }
+}
+
 // ── Tests ──────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::entities::Line;
     use crate::objects::{Dictionary, ObjectType};
+
+    /// T274/R13: a second layout's record is stored under the bare name, its
+    /// BLOCK marker keeps the suffix the reader takes the name from.
+    #[test]
+    fn inactive_paper_space_record_is_stored_under_the_bare_name() {
+        let mut doc = CadDocument::new();
+        doc.add_layout("Layout2").unwrap();
+        let active = paper_space_block_handle(&doc);
+        let second = doc.block_records.get("*Paper_Space0").unwrap();
+        let first = doc.block_records.get("*Paper_Space").unwrap();
+        assert_eq!(first.handle, active);
+        assert_eq!(dwg_block_record_name(&doc, second, active), "*Paper_Space");
+        assert_eq!(dwg_block_name(&doc, second, active), "*Paper_Space0");
+        assert_eq!(dwg_block_record_name(&doc, first, active), "*Paper_Space");
+        let named = crate::tables::BlockRecord::new("*Paper_Space_Detail");
+        assert_eq!(
+            dwg_block_record_name(&doc, &named, active),
+            "*Paper_Space_Detail"
+        );
+    }
 
     #[test]
     fn object_writer_creates_for_default_document() {

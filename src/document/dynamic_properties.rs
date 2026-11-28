@@ -50,6 +50,13 @@ impl CadDocument {
         }
     }
 
+    /// Evaluation graph (`ACAD_ENHANCEDBLOCK`) of a dynamic block definition:
+    /// the ordered nodes whose expressions are the definition's parameters,
+    /// actions and grips. `None` for ordinary blocks.
+    pub fn dynamic_block_graph(&self, definition: Handle) -> Option<&BlockEvaluationGraph> {
+        self.block_graph(definition)
+    }
+
     pub fn is_dynamic_block(&self, definition: Handle) -> bool {
         self.block_graph(definition).is_some()
     }

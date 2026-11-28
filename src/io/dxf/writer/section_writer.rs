@@ -41,19 +41,6 @@ fn sanitize_symbol_name(name: &str) -> String {
         .collect()
 }
 
-/// Whether a 2D heavy polyline can be down-saved as LWPOLYLINE.
-///
-/// LWPOLYLINE cannot represent 3D polylines, polygon/polyface meshes or
-/// curve-/spline-fitted polylines (fit data and vertex flags have no
-/// light equivalent), so those keep the legacy POLYLINE/VERTEX/SEQEND
-/// form. Plain 2D polylines only carry the CLOSED (1) and PLINEGEN (128)
-/// flags, which LWPOLYLINE maps 1:1.
-pub(crate) fn polyline2d_downsaves_to_lwpolyline(polyline: &Polyline2D) -> bool {
-    (polyline.flags.bits() & !0x81) == 0
-        && polyline.smooth_surface == SmoothSurfaceType::None
-        && polyline.vertices.iter().all(|v| v.flags.bits() == 0)
-}
-
 /// Legacy application objects that have no complete DXF representation.
 fn is_unrestorable_assoc_object(type_name: &str) -> bool {
     // Normalize: the DWG class names carry underscores (e.g.
@@ -107,6 +94,96 @@ pub struct SectionWriter<'a, W: DxfStreamWriter> {
     loft_reference_appid: Option<Handle>,
     /// Original DWG context used for opaque proxy payloads.
     source_dwg_context: Option<(DxfVersion, u8)>,
+    /// AWE (T72/S5): orphan anonymous dimension blocks left out of the DXF,
+    /// and every handle that belongs to them (see `orphan_dimension_blocks`).
+    skipped_blocks: HashSet<Handle>,
+    skipped_handles: HashSet<Handle>,
+    /// AWE (T126/G4): version of the DWG the document was read from, if any
+    /// (set with `source_dwg_context`, without its fallback).
+    document_dwg_source_version: Option<DxfVersion>,
+    /// AWE (T126/G5): T72/S3's conversion of pre-R2013 associative networks,
+    /// built for DXF AC1027+ output (empty otherwise).
+    assoc_upgrade: crate::io::dwg::dwg_stream_writers::object_writer::associative::AssocUpgrade,
+    /// The associative object being written is an action body whose
+    /// parameters moved to its action (see `assoc_upgrade`).
+    assoc_upgrading_body: bool,
+    /// The associative object being written is an action parameter moved to
+    /// its action (see `assoc_upgrade`).
+    assoc_upgrading_param: bool,
+}
+
+/// AWE (T72/S5): anonymous dimension blocks (`*D…`) that no DIMENSION,
+/// INSERT or TABLE references, with every handle that belongs to them: the
+/// record, its BLOCK/ENDBLK, its entities, and the extension dictionaries
+/// (and their contents) of the record and of those entities.
+///
+/// AutoCAD discards such blocks when it opens a DWG, so they are not part
+/// of the drawing it shows and its own DXFOUT never writes them; read back
+/// from a DXF, AutoCAD keeps them (c001: 29 extra blocks and 269 extra
+/// entities inside blocks against the DWG it came from).
+pub(crate) fn orphan_dimension_blocks(document: &CadDocument) -> (HashSet<Handle>, HashSet<Handle>) {
+    let mut used: HashSet<String> = HashSet::new();
+    for entity in document.entities() {
+        match entity {
+            EntityType::Insert(insert) => {
+                used.insert(insert.block_name.to_ascii_uppercase());
+            }
+            EntityType::Dimension(dimension) => {
+                used.insert(dimension.base().block_name.to_ascii_uppercase());
+            }
+            EntityType::Table(table) => {
+                used.insert(table.block_name.to_ascii_uppercase());
+                if let Some(h) = table.block_record_handle {
+                    if let Some(name) = document
+                        .block_records
+                        .iter()
+                        .find(|b| b.handle == h)
+                        .map(|b| b.name.to_ascii_uppercase())
+                    {
+                        used.insert(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut blocks = HashSet::new();
+    let mut handles = HashSet::new();
+    let mut xdicts = Vec::new();
+    for br in document.block_records.iter() {
+        let name = br.name.to_ascii_uppercase();
+        if !name.starts_with("*D") || used.contains(&name) {
+            continue;
+        }
+        blocks.insert(br.handle);
+        handles.extend([br.handle, br.block_entity_handle, br.block_end_handle]);
+        handles.extend(br.entity_handles.iter().copied());
+        if let Some(x) = document.xdic_by_handle.get(&br.handle) {
+            xdicts.push(*x);
+        }
+    }
+    if blocks.is_empty() {
+        return (blocks, handles);
+    }
+    for entity in document.entities() {
+        let c = entity.common();
+        if blocks.contains(&c.owner_handle) {
+            handles.insert(c.handle);
+            if let Some(x) = c.xdictionary_handle {
+                xdicts.push(x);
+            }
+        }
+    }
+    while let Some(x) = xdicts.pop() {
+        if x.is_null() || !handles.insert(x) {
+            continue;
+        }
+        if let Some(ObjectType::Dictionary(d)) = document.objects.get(&x) {
+            xdicts.extend(d.entries.iter().map(|(_, h)| *h));
+        }
+    }
+    handles.remove(&Handle::NULL);
+    (blocks, handles)
 }
 
 impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
@@ -131,6 +208,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             loft_input_entities: HashMap::new(),
             loft_reference_appid: None,
             source_dwg_context: None,
+            skipped_blocks: HashSet::new(),
+            skipped_handles: HashSet::new(),
+            document_dwg_source_version: None,
+            assoc_upgrade: Default::default(),
+            assoc_upgrading_body: false,
+            assoc_upgrading_param: false,
         }
     }
 
@@ -141,6 +224,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             document.dwg_source_version.unwrap_or(document.version),
             document.maintenance_version,
         ));
+        self.document_dwg_source_version = document.dwg_source_version;
+        self.assoc_upgrade =
+            crate::io::dwg::dwg_stream_writers::object_writer::associative::AssocUpgrade::build(
+                document,
+                self.dxf_version >= DxfVersion::AC1027,
+            );
         let mut set = HashSet::new();
         // Object handles — but EXCLUDE unsupported objects read from DWG that
         // have no DXF representation (Unknown with no raw_dxf_codes):
@@ -171,11 +260,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                         continue;
                     }
                 }
-                ObjectType::DynamicBlock(dynamic) => {
-                    if is_unrestorable_assoc_object(&dynamic.dxf_name) {
-                        continue;
-                    }
-                }
+                // AWE (T126/G3): the dynamic-block purge preventer is written
+                // (see write_dynamic_block_object_dxf), so it stays a valid
+                // dictionary target.
                 _ => {}
             }
             set.insert(*h);
@@ -313,6 +400,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 None
             })
             .unwrap_or(Handle::NULL);
+        // AWE (T72/S5): orphan anonymous dimension blocks are not written.
+        let (blocks, skipped) = orphan_dimension_blocks(document);
+        set.retain(|h| !skipped.contains(h));
+        self.skipped_blocks = blocks;
+        self.skipped_handles = skipped;
         self.valid_handles = set;
         // Store ByLayer/ByBlock linetype handles for use as default in MLeader etc.
         if let Some(lt) = document.line_types.get("ByLayer") {
@@ -1940,14 +2032,18 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// Write BLOCK_RECORD table
     fn write_block_record_table(&mut self, document: &CadDocument) -> Result<()> {
         let table_handle = document.block_records.handle();
+        // AWE (T72/S5): leave out orphan anonymous dimension blocks.
         self.write_table_header(
             "BLOCK_RECORD",
-            document.block_records.len(),
+            document.block_records.len() - self.skipped_blocks.len(),
             table_handle,
             document,
         )?;
 
         for block_record in document.block_records.iter() {
+            if self.skipped_blocks.contains(&block_record.handle) {
+                continue;
+            }
             self.write_block_record_entry(block_record, table_handle, document)?;
         }
 
@@ -2086,6 +2182,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_section_start("BLOCKS")?;
 
         for block_record in document.block_records.iter() {
+            // AWE (T72/S5): orphan anonymous dimension blocks are left out.
+            if self.skipped_blocks.contains(&block_record.handle) {
+                continue;
+            }
             self.write_block_definition(block_record, document)?;
         }
 
@@ -3306,6 +3406,19 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_handle(330, object.owner)?;
         match &object.data {
             DynamicBlockData::Unknown => {}
+            // AWE (T126/G3): the purge preventer is written as AutoCAD's DXFOUT
+            // writes it: its own subclass marker and 70, never 340. The DWG
+            // record may hold a block handle, but AutoCAD 2023 discards a DXF
+            // whose purge preventer carries 340 ("Invalid or incomplete DXF
+            // input"); that is why upstream dropped the object (and its
+            // dictionary entry) from every DXF.
+            DynamicBlockData::Representation(value)
+                if is_unrestorable_assoc_object(&object.dxf_name) =>
+            {
+                self.writer
+                    .write_subclass("AcDbDynamicBlockPurgePreventer")?;
+                self.writer.write_i16(70, value.flags)?;
+            }
             DynamicBlockData::Representation(value) => {
                 self.writer.write_subclass(&object.cpp_class_name)?;
                 self.writer.write_i16(70, value.flags)?;
@@ -4231,13 +4344,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
     /// Write POLYLINE entity (2D polyline)
     fn write_polyline2d(&mut self, polyline: &Polyline2D, owner: Handle) -> Result<()> {
-        // Down-save plain 2D polylines to LWPOLYLINE for R2000+ output.
-        // Writing every heavy polyline back as POLYLINE/VERTEX/SEQEND is a
-        // large structural divergence from the source drawing, and some CAD
-        // applications flag the resurrected VERTEX owner wiring on save.
-        if self.dxf_version >= DxfVersion::AC1015 && polyline2d_downsaves_to_lwpolyline(polyline) {
-            return self.write_polyline2d_as_lwpolyline(polyline, owner);
-        }
+        // AWE (T72/S2): a heavy 2D polyline stays POLYLINE/VERTEX/SEQEND, as
+        // AutoCAD's DXFOUT writes it. Upstream down-saved plain ones to
+        // LWPOLYLINE for R2000+, which changes the entity type of every
+        // such polyline (and drops its VERTEX/SEQEND) on a DWG -> DXF save.
         self.writer.write_entity_type("POLYLINE")?;
         self.write_common_entity_data(&polyline.common, owner)?;
         self.writer.write_subclass("AcDb2dPolyline")?;
@@ -4284,10 +4394,13 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_subclass("AcDbVertex")?;
             self.writer.write_subclass("AcDb2dVertex")?;
             self.writer.write_point3d(10, vertex.location)?;
-            if vertex.start_width != 0.0 {
+            // AWE (T72/S2): a VERTEX without 40/41 inherits the POLYLINE
+            // default width when read back, so write the vertex's own width
+            // whenever a default width is set, even when it is 0.
+            if vertex.start_width != 0.0 || polyline.start_width != 0.0 {
                 self.writer.write_double(40, vertex.start_width)?;
             }
-            if vertex.end_width != 0.0 {
+            if vertex.end_width != 0.0 || polyline.end_width != 0.0 {
                 self.writer.write_double(41, vertex.end_width)?;
             }
             if vertex.bulge != 0.0 {
@@ -4309,64 +4422,6 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         }
         self.writer.write_string(8, &polyline.common.layer)?;
 
-        Ok(())
-    }
-
-    /// Down-save a plain 2D heavy polyline as LWPOLYLINE (R2000+ output).
-    ///
-    /// Per-vertex widths are baked in: a VERTEX without codes 40/41 inherits
-    /// the POLYLINE default width, and LWPOLYLINE has no default-width slot —
-    /// the same baking the DXF reader applies when it reads a heavy polyline.
-    fn write_polyline2d_as_lwpolyline(
-        &mut self,
-        polyline: &Polyline2D,
-        owner: Handle,
-    ) -> Result<()> {
-        self.writer.write_entity_type("LWPOLYLINE")?;
-        self.write_common_entity_data(&polyline.common, owner)?;
-        self.writer.write_subclass("AcDbPolyline")?;
-        self.writer.write_i32(90, polyline.vertices.len() as i32)?;
-
-        let mut flags: i16 = 0;
-        if polyline.flags.is_closed() {
-            flags |= 1;
-        }
-        if polyline.flags.bits() & 128 != 0 {
-            flags |= 128;
-        }
-        self.writer.write_i16(70, flags)?;
-
-        self.writer.write_double(38, polyline.elevation)?;
-        if polyline.thickness != 0.0 {
-            self.writer.write_double(39, polyline.thickness)?;
-        }
-
-        for vertex in &polyline.vertices {
-            self.writer.write_double(10, vertex.location.x)?;
-            self.writer.write_double(20, vertex.location.y)?;
-            let start_width = if vertex.start_width != 0.0 {
-                vertex.start_width
-            } else {
-                polyline.start_width
-            };
-            let end_width = if vertex.end_width != 0.0 {
-                vertex.end_width
-            } else {
-                polyline.end_width
-            };
-            self.writer.write_double(40, start_width)?;
-            self.writer.write_double(41, end_width)?;
-            self.writer.write_double(42, vertex.bulge)?;
-            if vertex.id != 0 {
-                self.writer.write_i32(91, vertex.id)?;
-            }
-        }
-
-        self.write_normal(polyline.normal)?;
-
-        // XDATA precedes the child records in the legacy form; LWPOLYLINE has
-        // no child records, so it goes at the end of the entity's own codes.
-        self.write_xdata(&polyline.common.extended_data)?;
         Ok(())
     }
 
@@ -5144,18 +5199,16 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_double(10, arc.center.x)?;
                 self.writer.write_double(20, arc.center.y)?;
                 self.writer.write_double(40, arc.radius)?;
-                // AutoCAD stores a clockwise edge's angles as 360 minus each
-                // (ezdxf's ArcEdge says the same), so the file means the same arc.
-                let (start, end) = if arc.counter_clockwise {
-                    (super::degrees(arc.start_angle), super::degrees(arc.end_angle))
-                } else {
-                    (
-                        360.0 - super::degrees(arc.start_angle),
-                        360.0 - super::degrees(arc.end_angle),
-                    )
-                };
-                self.writer.write_double(50, start)?;
-                self.writer.write_double(51, end)?;
+                // AWE (T140/V3): a clockwise edge's angles are mirrored (360
+                // minus the geometric angle) in DXF and DWG alike, and the model
+                // keeps them as stored, as the DWG reader/writer and
+                // `transform.rs` do. Write them unchanged: converting here
+                // mirrored them a second time, and AutoCAD drew the arc's
+                // complement (c001 → DXF: a 352° arc for a 7.6° one).
+                self.writer
+                    .write_double(50, super::degrees(arc.start_angle))?;
+                self.writer
+                    .write_double(51, super::degrees(arc.end_angle))?;
                 self.writer
                     .write_i16(73, if arc.counter_clockwise { 1 } else { 0 })?;
             }
@@ -5284,8 +5337,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         })?;
         self.write_common_entity_data(&insert.common, owner)?;
         self.writer.write_subclass(insert.subclass_marker())?;
-        // Has-attributes flag (group code 66)
-        if insert.has_attributes() {
+        // Has-attributes flag (group code 66).
+        // AWE (T72/S1): also for an INSERT read with a SEQEND but no ATTRIB.
+        if insert.attributes_follow() {
             self.writer.write_i16(66, 1)?;
         }
         self.writer.write_string(2, &insert.block_name)?;
@@ -5324,8 +5378,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // XDATA precedes the child ATTRIB/SEQEND records.
         self.write_xdata(&insert.common.extended_data)?;
 
-        // Write child ATTRIB entities + SEQEND when attributes are present
-        if insert.has_attributes() {
+        // Write child ATTRIB entities + SEQEND when attributes follow
+        if insert.attributes_follow() {
             let insert_handle = insert.handle();
             for att in &insert.attributes {
                 if att.common.handle.is_null() {
@@ -5436,7 +5490,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_handle(5, vertex_handle)?;
             self.writer.write_handle(330, polyline_handle)?;
             self.writer.write_subclass("AcDbEntity")?;
-            self.writer.write_string(8, &vertex.layer)?;
+            // AWE (T213/T218, D1): a VERTEX always carries its parent POLYLINE's layer. A vertex
+            // read from DWG has an empty or stale layer name; AutoCAD rejects an empty code 8
+            // ("Bad entity layer") and AUDIT reports a different one ("layer != owner's").
+            self.writer.write_string(8, &polyline.common.layer)?;
             // Propagate parent color to vertex so CAD doesn't flag mismatch
             if polyline.common.color != Color::ByLayer {
                 self.writer.write_color(62, polyline.common.color)?;
@@ -6134,7 +6191,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         let mut remaining: Vec<(&Handle, &ObjectType)> = document.objects.iter().collect();
         remaining.sort_by_key(|(handle, _)| handle.value());
         for (handle, object) in remaining {
-            if *handle == root_handle {
+            // AWE (T72/S5): objects of left-out orphan dimension blocks.
+            if *handle == root_handle || self.skipped_handles.contains(handle) {
                 continue;
             }
             let object = object;
@@ -6173,14 +6231,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 ObjectType::BlockVisibilityParameter(obj) => {
                     self.write_block_visibility_parameter(obj)?
                 }
-                ObjectType::DynamicBlock(obj) => {
-                    // The purge preventer is unrestorable (see
-                    // is_unrestorable_assoc_object) and gets audit-skipped.
-                    if is_unrestorable_assoc_object(&obj.dxf_name) {
-                        continue;
-                    }
-                    self.write_dynamic_block_object_dxf(obj)?
-                }
+                ObjectType::DynamicBlock(obj) => self.write_dynamic_block_object_dxf(obj)?,
                 ObjectType::Associative(obj) => {
                     // Unrestorable associative-framework objects are not
                     // written (see is_unrestorable_assoc_object); they were
@@ -6998,7 +7049,22 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             }
             Data::MentalRayRenderSettings(value) => {
                 self.write_class_object_header(object, "AcDbRenderSettings")?;
-                self.write_render_settings_dxf(&value.base, false, false)?;
+                // AWE (T126/G4): the DXF side of T72/S4. A MENTALRAYRENDERSETTINGS
+                // read from a pre-R2013 DWG holds the stored class version
+                // itself (2 in c001); AutoCAD's DXFOUT 2018 of that drawing
+                // keeps 2. Adding one wrote 3, and AutoCAD 2023 then expects
+                // the newer field set ("expected group code 290") and discards
+                // the whole DXF.
+                let source_pre_r2013 = self
+                    .document_dwg_source_version
+                    .is_some_and(|v| v < DxfVersion::AC1027);
+                if source_pre_r2013 && self.dxf_version >= DxfVersion::AC1027 {
+                    let mut base = value.base.clone();
+                    base.class_version -= 1;
+                    self.write_render_settings_dxf(&base, false, false)?;
+                } else {
+                    self.write_render_settings_dxf(&value.base, false, false)?;
+                }
                 self.writer.write_subclass("AcDbMentalRayRenderSettings")?;
                 self.writer.write_i32(90, value.version)?;
                 self.writer.write_i32(90, value.sampling_min)?;
@@ -8736,22 +8802,15 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // Block owner handle
         self.writer.write_handle(330, table.block_owner_handle)?;
 
-        // Allocate new unique sort handles to avoid conflicts with entity handles.
-        // Sort entries by original sort_handle to preserve relative draw order,
-        // then assign sequential new handles so ascending order is maintained.
-        let entries: Vec<_> = table.entries().collect();
-        let mut sorted_indices: Vec<usize> = (0..entries.len()).collect();
-        sorted_indices.sort_by_key(|&i| entries[i].sort_handle.value());
-
-        let mut new_handles = vec![Handle::NULL; entries.len()];
-        for &idx in &sorted_indices {
-            new_handles[idx] = self.allocate_handle();
-        }
-
-        // Write entries in original order with new unique handles
-        for (i, entry) in entries.iter().enumerate() {
+        // AWE (T126/G1): write each entry's own sort handle, as AutoCAD's DXFOUT
+        // does. A sort handle is a draw-order key, normally the handle of another
+        // entity, so it may and does repeat entity handles. Upstream replaced
+        // the keys by newly allocated handles; those are larger than every
+        // entity handle, so every listed entity was drawn after every unlisted
+        // one and a WIPEOUT could cover what it was drawn under.
+        for entry in table.entries() {
             self.writer.write_handle(331, entry.entity_handle)?;
-            self.writer.write_handle(5, new_handles[i])?;
+            self.writer.write_handle(5, entry.sort_handle)?;
         }
 
         Ok(())
@@ -11740,7 +11799,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_handle(5, vertex_handle)?;
             self.writer.write_handle(330, mesh.common.handle)?;
             self.writer.write_subclass("AcDbEntity")?;
-            self.writer.write_string(8, &vertex.common.layer)?;
+            // AWE (T218/D1): a VERTEX always carries the parent POLYLINE's layer (AUDIT
+            // "AcDbPolyFaceMeshVertex layer != owner's" otherwise).
+            self.writer.write_string(8, &mesh.common.layer)?;
             self.writer.write_subclass("AcDbVertex")?;
             self.writer.write_subclass("AcDbPolyFaceMeshVertex")?;
 
@@ -11765,7 +11826,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_handle(5, face_handle)?;
             self.writer.write_handle(330, mesh.common.handle)?;
             self.writer.write_subclass("AcDbEntity")?;
-            self.writer.write_string(8, &face.common.layer)?;
+            self.writer.write_string(8, &mesh.common.layer)?;
             if let Some(c) = face.color {
                 if let Some(tc) = c.to_true_color_value() {
                     self.writer.write_i32(420, tc)?;
@@ -12011,7 +12072,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer
             .write_i16(72, if ole.is_paper_space { 1 } else { 0 })?;
         self.writer.write_i16(73, ole.lock_aspect as i16)?;
-        let data = ole.encoded_payload();
+        // AWE (T290): the OLE data as read while it still describes the frame (R8).
+        let data = ole.payload_bytes();
         if !data.is_empty() {
             self.writer.write_i32(90, data.len() as i32)?;
             // Write binary data in 127-byte hex chunks (code 310), encoded by the
@@ -12071,7 +12133,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_handle(5, vertex_handle)?;
             self.writer.write_handle(330, mesh_handle)?;
             self.writer.write_subclass("AcDbEntity")?;
-            self.writer.write_string(8, &vertex.common.layer)?;
+            // AWE (T218/D1): a VERTEX always carries the parent POLYLINE's layer (AutoCAD AUDIT
+            // "AcDbPolygonMeshVertex layer != owner's" otherwise; DWG vertices read as layer 0).
+            self.writer.write_string(8, &mesh.common.layer)?;
             // Propagate parent color to vertex so CAD doesn't flag mismatch
             if mesh.common.color != Color::ByLayer {
                 self.writer.write_color(62, mesh.common.color)?;

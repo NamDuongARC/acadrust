@@ -447,6 +447,35 @@ pub fn read_table_control(reader: &mut DwgMergedReader) -> TableControlData {
     }
 }
 
+/// Read DIMSTYLE_CONTROL: like [`read_table_control`], plus the R2000+
+/// hard-pointer list (DXF TABLE 71/340) that follows the entries.
+pub fn read_dimstyle_control(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+) -> (TableControlData, Vec<u64>) {
+    let entry_count = safe_count(reader.read_bit_long(), reader);
+    let listed = if version.r2000_plus() {
+        reader.read_byte() as usize
+    } else {
+        0
+    };
+    let mut entry_handles = Vec::new();
+    for _ in 0..entry_count {
+        entry_handles.push(reader.read_handle());
+    }
+    let mut hard = Vec::with_capacity(listed);
+    for _ in 0..listed {
+        hard.push(reader.read_handle());
+    }
+    (
+        TableControlData {
+            entry_count,
+            entry_handles,
+        },
+        hard,
+    )
+}
+
 /// Read VX_CONTROL (R13-R2000).
 pub fn read_vx_control(reader: &mut DwgMergedReader) -> VxControlData {
     let entry_count = reader.read_bit_short().max(0);
@@ -781,7 +810,11 @@ pub fn read_view(reader: &mut DwgMergedReader, version: DwgVersion) -> ViewData 
                 reader.read_cm_color(),
             )
         } else {
-            (true, 1, 0.0, 0.0, Color::from_index(250))
+            // AWE (T274/R18): no lighting before R2007. The reference program
+            // gives such a view the ambient color it gives a new one, RGB
+            // 51,51,51 (DXF 63 = 250 with 421 = 0x333333); ACI 250 alone lost
+            // the 421.
+            (true, 1, 0.0, 0.0, Color::from_rgb(51, 51, 51))
         };
 
     let paper_space = reader.read_bit();
@@ -948,7 +981,11 @@ pub fn read_vport(reader: &mut DwgMergedReader, version: DwgVersion) -> VPortDat
                 reader.read_cm_color(),
             )
         } else {
-            (true, 1, 0.0, 0.0, Color::from_index(250))
+            // AWE (T274/R18): no lighting before R2007. The reference program
+            // gives such a view the ambient color it gives a new one, RGB
+            // 51,51,51 (DXF 63 = 250 with 421 = 0x333333); ACI 250 alone lost
+            // the 421.
+            (true, 1, 0.0, 0.0, Color::from_rgb(51, 51, 51))
         };
 
     // Common viewport fields
@@ -1004,7 +1041,9 @@ pub fn read_vport(reader: &mut DwgMergedReader, version: DwgVersion) -> VPortDat
     let (grid_flags, grid_major) = if version.r2007_plus() {
         (reader.read_bit_short(), reader.read_bit_short())
     } else {
-        (2, 5)
+        // AWE (T274/R18): GRIDDISPLAY has no field before R2007; the reference
+        // program opens such a VPORT with its default 3, not 2.
+        (3, 5)
     };
 
     // External reference block handle
@@ -1613,6 +1652,24 @@ mod tests {
         let ctrl = read_table_control(&mut reader);
         assert_eq!(ctrl.entry_count, 3);
         assert_eq!(ctrl.entry_handles.len(), 3);
+    }
+
+    #[test]
+    fn dimstyle_control_lists_every_style_for_dxf_71_340() {
+        use crate::io::dwg::dwg_stream_writers::object_writer::write_dimstyle_control_body;
+        use crate::types::Handle;
+        let handles = [Handle::new(0x27), Handle::new(0x137), Handle::new(0x1B0)];
+        for (dwg, dxf) in [
+            (DwgVersion::AC18, DxfVersion::AC1018),
+            (DwgVersion::AC24, DxfVersion::AC1032),
+        ] {
+            let mut reader = make_reader(dwg, dxf, |w| {
+                write_dimstyle_control_body(w, dwg, &handles, &handles)
+            });
+            let (ctrl, listed) = read_dimstyle_control(&mut reader, dwg);
+            assert_eq!(ctrl.entry_handles, vec![0x27, 0x137, 0x1B0], "{dxf:?}");
+            assert_eq!(listed, vec![0x27, 0x137, 0x1B0], "{dxf:?}: TABLE 71/340");
+        }
     }
 
     #[test]

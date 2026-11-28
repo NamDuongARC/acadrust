@@ -112,7 +112,7 @@ fn acad_layout_and_plotstylename_nod_entries_match_bricscad() {
     assert_eq!(group_code, 350, "ACAD_GROUP stays a soft pointer");
 }
 
-// ── Issue 2: LWPOLYLINE down-save ───────────────────────────────────────
+// ── Issue 2: LWPOLYLINE down-save (reversed by AWE T72/S2) ───────────────────────────────────────
 
 fn plain_polyline() -> Polyline2D {
     let mut pl = Polyline2D::new();
@@ -133,53 +133,41 @@ fn plain_polyline() -> Polyline2D {
     pl
 }
 
+// AWE (T72/S2): AWE CAD keeps heavy 2D polylines as POLYLINE/VERTEX/SEQEND
+// (as AutoCAD's DXFOUT does), so this test asserts the opposite of the
+// upstream down-save to LWPOLYLINE. See AWE-CHANGES.md.
 #[test]
-fn plain_polyline2d_downsaves_to_lwpolyline_r2000_plus() {
+fn plain_polyline2d_keeps_legacy_form_r2000_plus() {
     let mut doc = CadDocument::with_version(DxfVersion::AC1032);
     doc.add_entity(EntityType::Polyline2D(plain_polyline()))
         .unwrap();
 
     let output = write_text(&doc);
-    assert!(
-        has_record(&output, "LWPOLYLINE"),
-        "expected LWPOLYLINE output"
-    );
-    assert!(
-        !has_record(&output, "POLYLINE"),
-        "legacy POLYLINE must not be written"
-    );
-    assert!(
-        !has_record(&output, "VERTEX"),
-        "VERTEX records must not be written"
-    );
-    assert!(
-        !has_record(&output, "SEQEND"),
-        "SEQEND records must not be written"
-    );
+    assert!(has_record(&output, "POLYLINE"), "heavy POLYLINE is kept");
+    assert!(has_record(&output, "VERTEX"));
+    assert!(has_record(&output, "SEQEND"));
+    assert!(!has_record(&output, "LWPOLYLINE"));
 
-    // Round-trip fidelity: geometry, bulge, widths and elevation survive the
-    // down-save with the defaults baked into each vertex.
+    // Round-trip fidelity: geometry, bulge, widths (default and per vertex)
+    // and elevation survive unchanged.
     let rt = read_bytes(DxfWriter::new(&doc).write_to_vec().unwrap());
     assert_eq!(rt.entity_count(), 1);
     for entity in rt.entities() {
         match entity {
-            EntityType::LwPolyline(lw) => {
-                assert!(lw.is_closed);
-                assert_eq!(lw.vertices.len(), 3);
-                assert_eq!(lw.elevation, 2.0);
-                assert_eq!(lw.vertices[0].location.x, 0.0);
-                assert_eq!(lw.vertices[0].location.y, 0.0);
-                assert_eq!(lw.vertices[0].bulge, 0.5);
-                assert_eq!(lw.vertices[0].start_width, 0.5, "default width baked in");
-                assert_eq!(
-                    lw.vertices[1].start_width, 1.0,
-                    "per-vertex width preserved"
-                );
-                assert_eq!(lw.vertices[1].end_width, 0.25);
-                assert_eq!(lw.vertices[2].start_width, 0.5, "default width baked in");
-                assert_eq!(lw.vertices[2].end_width, 0.0);
+            EntityType::Polyline2D(pl) => {
+                assert!(pl.is_closed());
+                assert_eq!(pl.vertices.len(), 3);
+                assert_eq!(pl.elevation, 2.0);
+                // The default width (0.5) is moved into the vertices by the
+                // DXF reader because vertex 1 carries its own width.
+                assert_eq!(pl.vertices[0].location.x, 0.0);
+                assert_eq!(pl.vertices[0].bulge, 0.5);
+                assert_eq!(pl.vertices[0].start_width, 0.0, "own width kept");
+                assert_eq!(pl.vertices[1].start_width, 1.0);
+                assert_eq!(pl.vertices[1].end_width, 0.25);
+                assert_eq!(pl.vertices[2].start_width, 0.0, "own width kept");
             }
-            other => panic!("expected LwPolyline after down-save, got {:?}", other),
+            other => panic!("expected Polyline2D, got {:?}", other),
         }
     }
 }
@@ -229,13 +217,15 @@ fn r14_output_keeps_legacy_polyline_form() {
     assert!(!has_record(&output, "LWPOLYLINE"));
 }
 
+// AWE (T72/S2): an empty 2D polyline is also kept as POLYLINE + SEQEND.
 #[test]
-fn empty_polyline2d_still_downsaves_without_children() {
+fn empty_polyline2d_keeps_legacy_form() {
     let mut doc = CadDocument::with_version(DxfVersion::AC1032);
     doc.add_entity(EntityType::Polyline2D(Polyline2D::new()))
         .unwrap();
 
     let output = write_text(&doc);
-    assert!(has_record(&output, "LWPOLYLINE"));
-    assert!(!has_record(&output, "SEQEND"));
+    assert!(has_record(&output, "POLYLINE"));
+    assert!(has_record(&output, "SEQEND"));
+    assert!(!has_record(&output, "LWPOLYLINE"));
 }

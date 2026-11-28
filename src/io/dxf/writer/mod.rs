@@ -273,6 +273,9 @@ impl<'a> DxfWriter<'a> {
         // so entity layer/linetype lookups miss and reference a name the
         // written table no longer defines (issue #80).
         crate::io::dwg::dwg_writer::prepare_table_keys(&mut prepared);
+        // AWE (T140/V1): pre-R2007 lock position lives in `AcDbAttr` EED. Runs
+        // before the table-handle pass, which numbers an APPID it registers.
+        crate::io::attribute_lock::prepare_for_save(&mut prepared, output_version, true);
         // Table entries added after the document was built or read
         // (`Layer::new` + `layers.add`, `AppId::new` + `app_ids.add`) still
         // carry NULL handles. Written as they are, each becomes a `5 / 0`
@@ -353,9 +356,7 @@ impl<'a> DxfWriter<'a> {
     }
 }
 
-fn count_extra_handles(document: &CadDocument, version: crate::types::DxfVersion) -> u64 {
-    use crate::objects::ObjectType;
-
+fn count_extra_handles(document: &CadDocument, _version: crate::types::DxfVersion) -> u64 {
     let mut count = 0u64;
 
     for entity in document.entities() {
@@ -365,13 +366,7 @@ fn count_extra_handles(document: &CadDocument, version: crate::types::DxfVersion
                 count += polyline.vertices.len() as u64 + 1;
             }
             EntityType::Polyline2D(polyline) => {
-                // Plain 2D polylines down-save as LWPOLYLINE for R2000+,
-                // which emits no child records (see SectionWriter).
-                if version >= crate::types::DxfVersion::AC1015
-                    && section_writer::polyline2d_downsaves_to_lwpolyline(polyline)
-                {
-                    continue;
-                }
+                // AWE (T72/S2): every 2D polyline is written as POLYLINE.
                 // Vertices + SEQEND all use allocate_handle()
                 count += polyline.vertices.len() as u64 + 1;
             }
@@ -409,7 +404,8 @@ fn count_extra_handles(document: &CadDocument, version: crate::types::DxfVersion
                 count += 1;
             }
             EntityType::Insert(insert) => {
-                if insert.has_attributes() {
+                // AWE (T72/S1): a SEQEND without ATTRIB is written too.
+                if insert.attributes_follow() {
                     count += insert
                         .attributes
                         .iter()
@@ -423,12 +419,8 @@ fn count_extra_handles(document: &CadDocument, version: crate::types::DxfVersion
         }
     }
 
-    // Count SortEntitiesTable sort entries (allocate_handle used for each)
-    for obj in document.objects.values() {
-        if let ObjectType::SortEntitiesTable(table) = obj {
-            count += table.len() as u64;
-        }
-    }
+    // AWE (T126/G1): SORTENTSTABLE entries keep their own sort handles and
+    // allocate none (upstream counted one new handle per entry here).
 
     // Null layer handles are allocated while writing the LAYER table.
     count += document

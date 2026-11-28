@@ -417,6 +417,12 @@ impl DxfReader {
         // they read back as flat solid fills. Rebuild them — gated to pre-R2004
         // so a native R2004+ gradient (read directly) always wins over any
         // stale round-trip EED left by an earlier edit.
+        // AWE (T140/V1): before R2007 the lock position of ATTDEF/ATTRIB is
+        // `AcDbAttr` XDATA, not group 280.
+        if document.version < crate::types::DxfVersion::AC1021 {
+            crate::io::attribute_lock::recover(&mut document);
+        }
+
         if document.version < crate::types::DxfVersion::AC1018 {
             crate::io::dwg::dwg_reader::recover_roundtrip_gradients(&mut document);
             // Pre-R2004 also stores an MTEXT background fill as round-trip EED

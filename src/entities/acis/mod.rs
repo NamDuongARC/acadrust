@@ -44,6 +44,7 @@
 
 pub mod parser;
 pub mod primitives;
+pub mod sheet; // AWE (T244/R1): planar sheet bodies (REGION)
 pub mod sab;
 pub mod types;
 pub mod writer;

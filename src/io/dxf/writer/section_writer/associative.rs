@@ -21,7 +21,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_handle(360, xdictionary)?;
             self.writer.write_string(102, "}")?;
         }
-        self.writer.write_handle(330, value.owner)?;
+        // AWE (T126/G5): an action parameter moved to its action is owned by it.
+        let owner = self
+            .assoc_upgrade
+            .param_owner
+            .get(&value.handle)
+            .copied()
+            .unwrap_or(value.owner);
+        self.writer.write_handle(330, owner)?;
         Ok(())
     }
 
@@ -439,8 +446,19 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
     fn write_assoc_action_param(&mut self, value: &AssocActionParam) -> Result<()> {
         self.writer.write_subclass("AcDbAssocActionParam")?;
-        self.writer.write_i16(90, value.is_r2013)?;
-        if self.dxf_version >= crate::types::DxfVersion::AC1027 {
+        // AWE (T126/G5): a parameter moved from a pre-R2013 body to its action
+        // gets the flag AutoCAD writes for it (1), as in the DWG writer (T72/S3);
+        // others keep their value.
+        let r2013 = self.dxf_version >= crate::types::DxfVersion::AC1027;
+        self.writer.write_i16(
+            90,
+            if self.assoc_upgrading_param {
+                value.is_r2013.max(1)
+            } else {
+                value.is_r2013
+            },
+        )?;
+        if r2013 {
             self.writer.write_i32(90, value.version)?;
         }
         self.writer.write_string(1, &value.name)?;
@@ -449,10 +467,21 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
     fn write_assoc_action_body(&mut self, value: &AssocActionBody) -> Result<()> {
         self.writer.write_subclass("AcDbAssocActionBody")?;
-        self.writer.write_i32(90, value.version)
+        // AWE (T126/G5): AutoCAD writes version 2 for a body upgraded to R2013+.
+        let version = if self.assoc_upgrading_body {
+            value.version.max(2)
+        } else {
+            value.version
+        };
+        self.writer.write_i32(90, version)
     }
 
     fn write_assoc_parameter_body(&mut self, value: &AssocParamBasedActionBody) -> Result<()> {
+        // AWE (T126/G5): an upgraded body has no parameter-based subclass; its
+        // parameters and values are written with the action.
+        if self.assoc_upgrading_body {
+            return Ok(());
+        }
         if value.version == 0
             && value.minor == 0
             && value.dependencies.is_empty()
@@ -772,6 +801,15 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         object: &AssociativeObject,
     ) -> Result<()> {
         self.write_assoc_header(object)?;
+        self.assoc_upgrading_body = self.assoc_upgrade.bodies.contains(&object.handle);
+        self.assoc_upgrading_param = self.assoc_upgrade.param_owner.contains_key(&object.handle);
+        let result = self.write_associative_data_dxf(object);
+        self.assoc_upgrading_body = false;
+        self.assoc_upgrading_param = false;
+        result
+    }
+
+    fn write_associative_data_dxf(&mut self, object: &AssociativeObject) -> Result<()> {
         match &object.data {
             AssociativeData::Unknown => {}
             AssociativeData::Dependency(value) => self.write_assoc_dependency(value)?,
@@ -802,9 +840,31 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     .write_bool(290, subent.dependent_on_compound_object)?;
             }
             AssociativeData::SurfaceActionBody(value) => self.write_assoc_surface(value)?,
-            AssociativeData::Action(value) => self.write_assoc_action(value)?,
+            AssociativeData::Action(value) => {
+                // AWE (T126/G5): T72/S3's upgrade, as AutoCAD's DXFOUT 2018 writes
+                // it: class version 2 with the body's parameters and values.
+                match self.assoc_upgrade.actions.get(&object.handle) {
+                    Some((parameters, values)) => {
+                        let mut action = value.clone();
+                        action.class_version = action.class_version.max(2);
+                        action.owned_parameters = parameters.clone();
+                        action.values = values.clone();
+                        self.write_assoc_action(&action)?
+                    }
+                    None => self.write_assoc_action(value)?,
+                }
+            }
             AssociativeData::Network(value) => {
-                self.write_assoc_action(&value.action)?;
+                // AWE (T126/G5): a network owning an upgraded action is written at
+                // class version 2 with an empty owned-action list (T72/S3).
+                let upgraded = self.assoc_upgrade.networks.contains(&object.handle);
+                if upgraded {
+                    let mut action = value.action.clone();
+                    action.class_version = action.class_version.max(2);
+                    self.write_assoc_action(&action)?;
+                } else {
+                    self.write_assoc_action(&value.action)?;
+                }
                 self.writer.write_subclass("AcDbAssocNetwork")?;
                 self.writer.write_i16(90, value.network_version)?;
                 self.writer.write_i32(90, value.network_action_index)?;
@@ -813,9 +873,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     self.writer
                         .write_handle(if action.is_owned { 360 } else { 330 }, action.dependency)?;
                 }
-                self.writer
-                    .write_i32(90, value.owned_actions.len() as i32)?;
-                for action in &value.owned_actions {
+                let owned: &[Handle] = if upgraded { &[] } else { &value.owned_actions };
+                self.writer.write_i32(90, owned.len() as i32)?;
+                for action in owned {
                     self.writer.write_handle(330, *action)?;
                 }
             }

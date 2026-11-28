@@ -1236,6 +1236,17 @@ pub struct SummaryInfo {
     pub custom_properties: Vec<(String, String)>,
 }
 
+/// AWE (T157c): reader bookkeeping of one table record or block record, moved
+/// out by [`CadDocument::take_record_side_data`] while the record is removed.
+#[derive(Debug, Clone, Default)]
+pub struct RecordSideData {
+    eed: Option<Vec<(u64, Vec<u8>)>>,
+    xdic: Option<Handle>,
+    reactors: Option<Vec<Handle>>,
+    xdata: Option<crate::xdata::ExtendedData>,
+    block_entities: Option<Vec<Handle>>,
+}
+
 /// A CAD document containing all drawing data
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1381,6 +1392,25 @@ pub struct CadDocument {
     /// (vertices, faces, SEQENDs). Keyed by BlockRecord handle. Used by the writer to produce
     /// correct owned_object_count without re-expanding from the document model.
     pub(crate) block_entity_handles: HashMap<Handle, Vec<Handle>>,
+
+    /// AWE (T276): records present in the source DWG that the source does not
+    /// list as live: a symbol-table record missing from its table control's
+    /// entry list, or an entity missing from every block record's entity list
+    /// (R2004+) / first-last chain (R13-R2000), including entities whose owner
+    /// block record is absent. AutoCAD neither lists nor draws them. They stay
+    /// in the document so a save keeps them (no data loss), and the DWG writer
+    /// re-emits them without adding them to any control or block list.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) unlisted_records: HashSet<Handle>,
+
+    /// AWE (T304): the source DIMSTYLE_CONTROL lists, `(hard-pointer list,
+    /// entries)`. The hard-pointer list is DXF TABLE 71/340: AutoCAD files
+    /// list a subset of the styles there, in their own order (R15). The DWG
+    /// writer keeps that list and appends only styles the source did not
+    /// have. `None` when not read from a DWG (every style is listed).
+    /// AWE (T326): empty, not `None`, for an R13/R14 DWG (no list there).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) dimstyle_control_lists: Option<(Vec<Handle>, Vec<Handle>)>,
 
     /// DWG version this document was read from (set by the DWG reader).
     /// Verbatim raw blobs (Unknown objects, EED) are encoded for this version
@@ -1612,6 +1642,8 @@ impl CadDocument {
             xdic_by_handle: HashMap::new(),
             reactors_by_handle: HashMap::new(),
             block_entity_handles: HashMap::new(),
+            unlisted_records: HashSet::new(),
+            dimstyle_control_lists: None,
             dwg_source_version: None,
             preview: None,
             acis_sab_handles: Vec::new(),
@@ -1748,8 +1780,10 @@ impl CadDocument {
     ///
     /// Unsupported objects (e.g. AEC/Civil3D), unknown graphical records and
     /// EED blobs are stored as the source version's bytes; they can only be
-    /// re-emitted to the exact source version. When `target` differs the writer must drop
-    /// them, so a caller that wants a lossless round-trip should save in
+    /// re-emitted verbatim to the exact source version. When `target`
+    /// differs the writer keeps unsupported objects as proxy objects where it
+    /// can ([`Self::custom_object_saves`]) and drops the rest, so a caller
+    /// that wants a lossless round-trip should save in
     /// [`dwg_source_version`](Self::dwg_source_version) instead. Returns false
     /// when there is nothing version-locked (or the document is not from DWG).
     pub fn has_version_locked_data(&self, target: DxfVersion) -> bool {
@@ -1761,13 +1795,13 @@ impl CadDocument {
             return false;
         }
         // Unsupported non-graphical objects preserved as raw bytes.
-        let raw_objects = self.objects.values().any(|object| match object {
-            crate::objects::ObjectType::Unknown {
-                raw_dwg_data: Some(_),
-                ..
-            } => true,
-            crate::objects::ObjectType::Arch(value) => value.raw_dwg_data.is_some(),
-            _ => false,
+        // AWE (T275/E2): those the writer keeps as proxy objects are not
+        // lost; only those it has to leave out are.
+        let raw_objects = self.custom_object_saves(target).iter().any(|report| {
+            matches!(
+                report.save,
+                crate::io::dwg::raw_proxy::CustomObjectSave::Dropped(_)
+            )
         });
         if raw_objects {
             return true;
@@ -2341,6 +2375,10 @@ impl CadDocument {
         }
         for object in self.objects.values() {
             include_handle!(object.intrinsic_handle());
+        }
+        // AWE (T276): records kept only as source bytes still own a handle.
+        for handle in &self.unlisted_records {
+            include_handle!(*handle);
         }
 
         self.next_handle = next_handle;
@@ -3838,6 +3876,95 @@ impl CadDocument {
         removed
     }
 
+    /// AWE (T157c): move out the bookkeeping the DWG reader keeps beside the
+    /// table record or block record `handle` (verbatim EED, extension
+    /// dictionary link, reactors, structured XDATA, original block member
+    /// list). Call it when the record itself is removed from its table, so
+    /// nothing keyed by the removed handle reaches the writer; put it back
+    /// with [`put_record_side_data`](Self::put_record_side_data) when the
+    /// record is restored. Objects owned by the record (its extension
+    /// dictionary and what that holds) are not touched here.
+    pub fn take_record_side_data(&mut self, handle: Handle) -> RecordSideData {
+        RecordSideData {
+            eed: self.eed_by_handle.remove(&handle),
+            xdic: self.xdic_by_handle.remove(&handle),
+            reactors: self.reactors_by_handle.remove(&handle),
+            xdata: self.object_xdata.remove(&handle),
+            block_entities: self.block_entity_handles.remove(&handle),
+        }
+    }
+
+    /// AWE (T157c): put back what [`take_record_side_data`](Self::take_record_side_data)
+    /// moved out of `handle`.
+    pub fn put_record_side_data(&mut self, handle: Handle, data: RecordSideData) {
+        if let Some(v) = data.eed {
+            self.eed_by_handle.insert(handle, v);
+        }
+        if let Some(v) = data.xdic {
+            self.xdic_by_handle.insert(handle, v);
+        }
+        if let Some(v) = data.reactors {
+            self.reactors_by_handle.insert(handle, v);
+        }
+        if let Some(v) = data.xdata {
+            self.object_xdata.insert(handle, v);
+        }
+        if let Some(v) = data.block_entities {
+            self.block_entity_handles.insert(handle, v);
+        }
+    }
+
+    /// AWE (T157c): `true` when the reader kept reactors for the non-entity
+    /// record `handle` (another object watches it).
+    pub fn has_record_reactors(&self, handle: Handle) -> bool {
+        self.reactors_by_handle
+            .get(&handle)
+            .is_some_and(|r| r.iter().any(|h| !h.is_null()))
+    }
+
+    /// AWE (T157c): the original member list of block record `handle` as the
+    /// DWG reader saw it (sub-entities included), when it kept one.
+    pub fn original_block_members(&self, handle: Handle) -> Option<&[Handle]> {
+        self.block_entity_handles.get(&handle).map(Vec::as_slice)
+    }
+
+    /// AWE (T276): `true` when the source DWG holds record `handle` but does
+    /// not list it as live (see `unlisted_records`). Such a symbol-table
+    /// record is not in its table control, and such an entity is in no block
+    /// record's entity list, so AutoCAD neither lists nor draws it. Viewers
+    /// and table listings should skip it; saving keeps it as it was.
+    pub fn is_unlisted_record(&self, handle: Handle) -> bool {
+        self.unlisted_records.contains(&handle)
+    }
+
+    /// AWE (T276): keep record `handle` in the drawing but out of every list,
+    /// as a source DWG does with a record AutoCAD does not treat as live: an
+    /// entity leaves its block record's entity list, a symbol-table record is
+    /// left out of its table control. The DWG writer still writes it.
+    pub fn mark_unlisted_record(&mut self, handle: Handle) {
+        for record in self.block_records.iter_mut() {
+            record.entity_handles.retain(|member| *member != handle);
+        }
+        self.unlisted_records.insert(handle);
+    }
+
+    /// AWE (T276): every record the source DWG holds without listing it as
+    /// live, in no particular order (see [`is_unlisted_record`](Self::is_unlisted_record)).
+    pub fn unlisted_records(&self) -> impl Iterator<Item = Handle> + '_ {
+        self.unlisted_records.iter().copied()
+    }
+
+    /// AWE (T304): the DIMSTYLE_CONTROL hard-pointer list (DXF TABLE 71/340)
+    /// of the source DWG, in its order, or `None` when the drawing was not read
+    /// from a DWG. A DWG save writes this list back, plus the styles the
+    /// source did not have. AWE (T326): empty for an R13/R14 source, which has
+    /// no such list.
+    pub fn source_dimstyle_control_list(&self) -> Option<&[Handle]> {
+        self.dimstyle_control_lists
+            .as_ref()
+            .map(|(listed, _)| listed.as_slice())
+    }
+
     /// Add a new paper space layout to the document.
     ///
     /// Creates the backing `*Paper_Space<N>` block record, a [`Layout`]
@@ -4468,6 +4595,17 @@ impl CadDocument {
         }
     }
 
+    /// Attach the dictionary object `dictionary` (already in
+    /// [`CadDocument::objects`]) as `owner`'s extension dictionary: DXF 360 of
+    /// an entity, or the side map used for table records and objects. The
+    /// dictionary's own owner (330) is left to the caller.
+    pub fn set_extension_dictionary(&mut self, owner: Handle, dictionary: Handle) {
+        if let Some(entity) = self.get_entity_mut(owner) {
+            entity.common_mut().xdictionary_handle = Some(dictionary);
+        }
+        self.xdic_by_handle.insert(owner, dictionary);
+    }
+
     /// Ensure an extension dictionary exists for `owner`.
     pub fn ensure_extension_dictionary(&mut self, owner: Handle) -> Handle {
         if let Some(handle) = self.extension_dictionary_handle(owner) {
@@ -4887,6 +5025,23 @@ impl CadDocument {
     }
 
     pub fn copy_evaluated_block_metadata(&mut self, source: Handle, target: Handle) -> Result<()> {
+        self.copy_evaluated_block_metadata_with(source, target, &mut |doc: &mut CadDocument| {
+            Some(doc.allocate_handle())
+        })
+    }
+
+    /// [`CadDocument::copy_evaluated_block_metadata`] with the handle of the
+    /// copied extension dictionary taken from `alloc` instead of
+    /// [`CadDocument::allocate_handle`]. A caller that hands out handles from
+    /// its own pool (an editor session reserving handles ahead of the
+    /// document's seed) must use this form: mixing the two pools issues one
+    /// handle twice, and the later object silently replaces the dictionary.
+    pub fn copy_evaluated_block_metadata_with(
+        &mut self,
+        source: Handle,
+        target: Handle,
+        alloc: &mut dyn FnMut(&mut Self) -> Option<Handle>,
+    ) -> Result<()> {
         for handle in [source, target] {
             if !self
                 .block_records
@@ -4908,11 +5063,23 @@ impl CadDocument {
         } else {
             None
         };
+        let handle = match dictionary {
+            Some(_) => Some(
+                alloc(self).ok_or("No handle for the copied extension dictionary")?,
+            ),
+            None => None,
+        };
         if let Some(data) = self.eed_by_handle.get(&source).cloned() {
             self.eed_by_handle.insert(target, data);
         }
-        if let Some(mut dictionary) = dictionary {
-            let handle = self.allocate_handle();
+        // Decoded records too: verbatim EED is only written back to the
+        // version it was read from, so a save to another version keeps the
+        // tags only through these.
+        if let Some(mut data) = self.object_xdata.get(&source).cloned() {
+            data.raw_dwg_eed.clear();
+            self.object_xdata.insert(target, data);
+        }
+        if let (Some(mut dictionary), Some(handle)) = (dictionary, handle) {
             dictionary.handle = handle;
             dictionary.owner = target;
             dictionary.reactors.clear();
@@ -6425,6 +6592,18 @@ impl CadDocument {
                     resolve(&mut attribute.common);
                 }
             }
+        }
+    }
+
+    /// AWE (T295): replace the original member list kept for block record
+    /// `handle` (see [`original_block_members`](Self::original_block_members)).
+    /// The DWG writer keeps that order when it matches the live members, so a
+    /// host that reorders a block's entities (attribute definitions moved in
+    /// a block attribute manager) sets it to the new order as well. Does
+    /// nothing when the reader kept no list for `handle`.
+    pub fn set_original_block_members(&mut self, handle: Handle, members: Vec<Handle>) {
+        if let Some(list) = self.block_entity_handles.get_mut(&handle) {
+            *list = members;
         }
     }
 }

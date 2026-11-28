@@ -323,6 +323,15 @@ pub(crate) fn object_class_names(object: &ObjectType) -> Vec<std::borrow::Cow<'_
             value.dxf_name()
         }
         ObjectType::RegisteredClass(value) if value.properties.is_empty() => &value.dxf_name,
+        // AWE (T275/E2): a custom object saved to another version is written as
+        // a proxy that names its class, so the class must stay in the table.
+        ObjectType::Unknown {
+            type_name,
+            raw_dwg_data: Some(_),
+            ..
+        } => type_name,
+        ObjectType::Arch(value) if value.raw_dwg_data.is_some() => &value.dxf_name,
+        ObjectType::ProxyObject(value) if !value.dxf_subclass.is_empty() => &value.dxf_subclass,
         ObjectType::Associative(value) => {
             let canonical = associative_canonical_name(&value.dxf_name);
             return vec![
@@ -379,6 +388,9 @@ impl<'a> DwgObjectWriter<'a> {
         let preserved_record = match obj {
             ObjectType::DynamicBlock(value) => Some((value.handle, value.xdictionary_handle)),
             ObjectType::Associative(value) => Some((value.handle, value.xdictionary_handle)),
+            // AWE (T292): an unchanged DGN line style keeps its source bytes on a
+            // save to the version it was read from (see the reader's capture).
+            ObjectType::DgnLineStyle(value) => Some((value.handle, value.xdictionary_handle)),
             _ => None,
         };
         if let Some((handle, source_dictionary)) = preserved_record {
@@ -474,15 +486,31 @@ impl<'a> DwgObjectWriter<'a> {
             }
             ObjectType::DgnLineStyle(value) => self.write_dgn_line_style_object(value),
             ObjectType::ProxyObject(value) => self.write_proxy_object(value),
-            ObjectType::Arch(value) => {
-                self.write_architecture_object(value);
-            }
+            ObjectType::Arch(value) => match value.raw_dwg_data.as_deref() {
+                // AWE (T275/E2): another version gets the source body as a proxy.
+                Some(raw) if !self.raw_passthrough_compatible(value.raw_dwg_version) => {
+                    if let Some(source) = value.raw_dwg_version {
+                        self.write_raw_object_as_proxy(
+                            value.handle,
+                            value.owner,
+                            &value.dxf_name,
+                            raw,
+                            value.raw_dwg_handle_bits,
+                            source,
+                            Some((value.reactors.as_slice(), value.xdictionary_handle)),
+                        );
+                    }
+                }
+                _ => self.write_architecture_object(value),
+            },
             ObjectType::VisualStyle(v) => self.write_visual_style(v),
             ObjectType::Material(m) => self.write_material(m),
             ObjectType::TableContent(t) => self.write_table_content_object(t),
             ObjectType::TableStyle(t) => self.write_table_style(t),
             ObjectType::Unknown {
+                type_name,
                 handle,
+                owner,
                 raw_dwg_data,
                 raw_dwg_handle_bits,
                 raw_dwg_version,
@@ -491,6 +519,18 @@ impl<'a> DwgObjectWriter<'a> {
                 if let Some(ref raw) = raw_dwg_data {
                     if self.raw_passthrough_compatible(*raw_dwg_version) {
                         self.register_raw_object(*handle, raw, *raw_dwg_handle_bits);
+                    } else if let Some(source) = *raw_dwg_version {
+                        // AWE (T275/E2): another version gets the source body as
+                        // a proxy object instead of being refused.
+                        self.write_raw_object_as_proxy(
+                            *handle,
+                            *owner,
+                            type_name,
+                            raw,
+                            *raw_dwg_handle_bits,
+                            source,
+                            None,
+                        );
                     }
                 }
             }
@@ -567,18 +607,21 @@ impl<'a> DwgObjectWriter<'a> {
                 root_component,
                 ..
             } => {
-                self.writer.write_variable_text(description);
+                // AWE (T319): field order of the reference application's
+                // records (see the reader); the description stands right
+                // before the UID that ends the data.
                 self.writer.write_bit_long(*version);
                 self.writer.write_bit_long(*style_number);
-                self.writer.write_bytes(component_uid);
-                self.writer.write_bit(*is_continuous);
                 self.writer.write_bit_double(*unit_definition);
-                self.writer.write_bit_double(*unit_scale);
                 self.writer.write_bit_long(*units_type);
+                self.writer.write_bit_double(*unit_scale);
+                self.writer.write_bit(*is_continuous);
                 self.writer.write_bit(*is_element);
                 self.writer.write_bit(*is_physical);
                 self.writer.write_bit(*is_scale_independent);
                 self.writer.write_bit(*is_snappable);
+                self.write_dgn_line_style_description(description);
+                self.writer.write_bytes(component_uid);
                 self.writer
                     .write_handle(DwgReferenceType::HardPointer, root_component.value());
             }
@@ -592,9 +635,12 @@ impl<'a> DwgObjectWriter<'a> {
                 component,
                 ..
             } => {
-                self.writer.write_variable_text(description);
+                // AWE (T318): version and type come before the description
+                // (inline before R2007, where the order matters). AWE (T319):
+                // inline with its NUL, as the reference application writes it.
                 self.writer.write_bit_long(*version);
                 self.writer.write_bit_long(kind.code());
+                self.write_dgn_line_style_description(description);
                 self.writer.write_bytes(component_uid);
                 self.writer.write_bit_double(*scale);
                 self.writer.write_bytes(&[*property_flags]);
@@ -607,6 +653,18 @@ impl<'a> DwgObjectWriter<'a> {
             } => self.write_registered_payload(payload, object_ids),
         }
         self.register_object(value.handle);
+    }
+
+    /// AWE (T319): the description of a DGN line-style record. Before R2007
+    /// the reference application writes it inline with its terminating NUL
+    /// counted in the length (`DIVIDE2` is BS 8); R2007+ keeps it in the
+    /// string stream without one. The reader drops the NUL.
+    fn write_dgn_line_style_description(&mut self, description: &str) {
+        if self.dxf_version < DxfVersion::AC1021 {
+            self.writer.write_variable_text(&format!("{description}\0"));
+        } else {
+            self.writer.write_variable_text(description);
+        }
     }
 
     fn write_dgn_line_style_component(&mut self, component: &DgnLsComponentData) {
@@ -674,11 +732,11 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_bit(pattern.has_iteration_limit);
         self.writer.write_bit(pattern.is_single_segment);
         self.writer.write_bit_long(pattern.iteration_limit);
+        // AWE (T319): the phase mode is a BL before the phases (see the reader).
+        self.writer
+            .write_bit_long(i32::from(pattern.phase_mode.code()));
         self.writer.write_bit_double(pattern.auto_phase);
         self.writer.write_bit_double(pattern.phase);
-        let phase_mode = pattern.phase_mode.code();
-        self.writer.write_bit((phase_mode & 2) != 0);
-        self.writer.write_bit((phase_mode & 1) != 0);
         self.writer.write_bit_long(pattern.strokes.len() as i32);
         for stroke in &pattern.strokes {
             self.writer.write_bit(stroke.is_dash);
@@ -722,7 +780,81 @@ impl<'a> DwgObjectWriter<'a> {
         }
     }
 
+    /// The class number a proxy names in the table written with it.
+    fn proxy_class_id(&self, value: &ProxyObject) -> i32 {
+        // AWE (T275/E2): a save to another version may renumber the class table
+        // (`prepare_legacy_classes`); the proxy names its class by the number
+        // the class has in the table written with it.
+        if self.document.dwg_source_version != Some(self.dxf_version)
+            && !value.dxf_subclass.is_empty()
+        {
+            self.document
+                .classes
+                .get_by_name(&value.dxf_subclass)
+                .map_or(value.class_id, |class| i32::from(class.class_number))
+        } else {
+            value.class_id
+        }
+    }
+
+    /// AWE (T318): the class type code to write a proxy object with as the
+    /// object of its class, on a save to another pre-R2007 version.
+    ///
+    /// A proxy keeps its class data in the object format it names (`dwg_version`,
+    /// the AuxHeader numbering). Saved down to that very format, the data is
+    /// the class's own record body: the reference CAD application writes it so
+    /// (corpus G0 `c079`, `c081`: section and detail view styles, scales, a cell
+    /// style map and an MLeader style kept as proxies `cn:AcDb…` in format 25,
+    /// saved by that application as 2004 objects whose bits equal the proxy
+    /// data, with the proxy's handles). Written as a proxy instead, it is not
+    /// turned back into its class on open and AUDIT reports the dictionaries
+    /// that list it (`eNotThatKindOfClass`).
+    ///
+    /// Only for data with no separate string stream (pre-R2007 targets), binary
+    /// (not DXF) data, and a class in the table whose name the proxy's subclass
+    /// text agrees with (`cn:` + C++ class name, or the DXF name).
+    fn native_type_for_proxy(&self, value: &ProxyObject) -> Option<i16> {
+        if self.version.r2007_plus()
+            || self.document.dwg_source_version == Some(self.dxf_version)
+            || value.from_dxf
+            || value.text_payload.bit_count > 0
+            || value.dwg_version != crate::io::dwg::raw_proxy::proxy_data_format(self.dxf_version)
+        {
+            return None;
+        }
+        let class_id = self.proxy_class_id(value);
+        let class = self
+            .document
+            .classes
+            .iter()
+            .find(|class| i32::from(class.class_number) == class_id)?;
+        if class.class_number < 500 || class.is_an_entity {
+            return None;
+        }
+        let subclass = value.dxf_subclass.as_str();
+        let named = subclass.is_empty()
+            || subclass.eq_ignore_ascii_case(&class.dxf_name)
+            || subclass
+                .strip_prefix("cn:")
+                .is_some_and(|cpp| cpp.eq_ignore_ascii_case(&class.cpp_class_name));
+        named.then_some(class.class_number)
+    }
+
     fn write_proxy_object(&mut self, value: &ProxyObject) {
+        if let Some(type_code) = self.native_type_for_proxy(value) {
+            // AWE (T318): the proxy's class data is already in the target's
+            // own object format, so it is written as the object itself.
+            self.write_common_non_entity_data(
+                type_code,
+                value.handle,
+                value.owner,
+                &value.reactors,
+                &value.xdictionary_handle,
+            );
+            self.write_registered_payload(&value.payload, &value.object_ids);
+            self.register_object(value.handle);
+            return;
+        }
         self.write_common_non_entity_data(
             common::OBJ_PROXY_OBJECT,
             value.handle,
@@ -730,7 +862,14 @@ impl<'a> DwgObjectWriter<'a> {
             &value.reactors,
             &value.xdictionary_handle,
         );
-        self.writer.write_bit_long(value.class_id);
+        self.write_proxy_object_fields(value);
+    }
+
+    /// The proxy-object fields after the common object data: class, data
+    /// format, class data bits, string-stream bits and object references.
+    pub(super) fn write_proxy_object_fields(&mut self, value: &ProxyObject) {
+        let class_id = self.proxy_class_id(value);
+        self.writer.write_bit_long(class_id);
         if self.dxf_version > crate::types::DxfVersion::AC1015 {
             let dxf_subclass = if value.dxf_subclass.is_empty() {
                 self.document
@@ -765,6 +904,33 @@ impl<'a> DwgObjectWriter<'a> {
             let byte = text_payload.get(bit_index / 8).copied().unwrap_or(0);
             self.writer
                 .write_text_bit((byte & (0x80 >> (bit_index % 8))) != 0);
+        }
+        // AWE (T293): a pre-R2007 record has no string stream, so the strings
+        // of an R2007+ proxy follow its data inline (above). The reference
+        // application frames them there as an R2007+ record frames its string
+        // stream: the string size in bits (one 16-bit little-endian word below
+        // 0x8000, else the R2007 flag words), then a set "has strings" bit.
+        // Observed on corpus G0 `c010` (6 proxies saved 2018 -> 2004, every one
+        // data + strings + 17 bits). Without it the reference application
+        // refused the drawing.
+        if !self.version.r2007_plus() && value.text_payload.bit_count > 0 {
+            let size = u64::from(value.text_payload.bit_count);
+            if size >= 0x8000 {
+                if size >= 0x4000_0000 {
+                    self.writer
+                        .write_raw_short(((size >> 30) & 0xFFFF) as u16 as i16);
+                    self.writer
+                        .write_raw_short(((((size >> 15) & 0x7FFF) | 0x8000) as u16) as i16);
+                } else {
+                    self.writer
+                        .write_raw_short(((size >> 15) & 0xFFFF) as u16 as i16);
+                }
+                self.writer
+                    .write_raw_short((((size & 0x7FFF) | 0x8000) as u16) as i16);
+            } else {
+                self.writer.write_raw_short(size as u16 as i16);
+            }
+            self.writer.write_bit(true);
         }
         for object_id in &value.object_ids {
             let reference_type = match object_id.kind {
@@ -809,8 +975,9 @@ impl<'a> DwgObjectWriter<'a> {
         }
         self.writer.write_bit_long(value.eval_node_id);
         self.writer.write_variable_text(&value.element_name);
-        self.writer.write_bit_long(value.element_major);
-        self.writer.write_bit_long(value.element_minor);
+        let (major, minor) = self.block_element_version(value.element_major, value.element_minor);
+        self.writer.write_bit_long(major);
+        self.writer.write_bit_long(minor);
         self.writer.write_bit_long(value.element_eed_1071);
         self.writer.write_bit(value.show_properties);
         self.writer.write_bit(value.chain_actions);
@@ -1506,8 +1673,17 @@ impl<'a> DwgObjectWriter<'a> {
             },
             Some(obj) if self.lacks_object_class(obj) => false,
             Some(obj) => match obj {
+                // AWE (T318): from R2004 the writer files visual styles in the
+                // pre-R2010 layout (`write_visual_style`, with the R2010+
+                // properties in `ACAD_XREC_ROUNDTRIP`), as the reference CAD
+                // application does. They are written on every such save, so the
+                // `ACAD_VISUALSTYLE` dictionary must list them: left out, it was
+                // written empty, that application rebuilt the default styles
+                // under new handles on open, and a viewport whose round-trip
+                // record names its style failed AUDIT ("Paperspace Viewport
+                // Visual Style Not Valid", corpus G0 `c003`, `c081` saved as 2004).
                 ObjectType::VisualStyle(_) => {
-                    (self.version.r2007_plus()
+                    (self.dxf_version >= DxfVersion::AC1018
                         || self.document.dwg_source_version == Some(self.dxf_version))
                         && self.document.classes.get_by_name("VISUALSTYLE").is_some()
                 }
@@ -1519,13 +1695,19 @@ impl<'a> DwgObjectWriter<'a> {
                 ObjectType::TableStyle(_) => {
                     self.document.classes.get_by_name("TABLESTYLE").is_some()
                 }
-                ObjectType::Arch(value) => {
-                    value.raw_dwg_data.is_some()
-                        && self.raw_passthrough_compatible(value.raw_dwg_version)
-                }
+                ObjectType::Arch(value) => value.raw_dwg_data.as_deref().is_some_and(|raw| {
+                    self.raw_passthrough_compatible(value.raw_dwg_version)
+                        || self.raw_proxy_writable(
+                            &value.dxf_name,
+                            raw,
+                            value.raw_dwg_handle_bits,
+                            value.raw_dwg_version,
+                        )
+                }),
                 ObjectType::Unknown {
                     type_name,
                     raw_dwg_data,
+                    raw_dwg_handle_bits,
                     raw_dwg_version,
                     ..
                 } => {
@@ -1536,8 +1718,17 @@ impl<'a> DwgObjectWriter<'a> {
                     {
                         return false;
                     }
-                    // Exclude raw objects dropped on incompatible cross-version save.
-                    raw_dwg_data.is_some() && self.raw_passthrough_compatible(*raw_dwg_version)
+                    // Raw objects are kept verbatim in their own version and
+                    // as proxies elsewhere (AWE T275/E2); the rest are dropped.
+                    raw_dwg_data.as_deref().is_some_and(|raw| {
+                        self.raw_passthrough_compatible(*raw_dwg_version)
+                            || self.raw_proxy_writable(
+                                type_name,
+                                raw,
+                                *raw_dwg_handle_bits,
+                                *raw_dwg_version,
+                            )
+                    })
                 }
                 _ => true,
             },

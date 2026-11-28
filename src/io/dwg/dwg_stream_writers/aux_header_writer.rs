@@ -32,12 +32,19 @@ pub(crate) fn dwg_internal_version(version: DxfVersion) -> i16 {
 /// Map DxfVersion to the maintenance release version used in AuxHeader.
 ///
 /// Must match the file header metadata maintenance byte (0x0B, 0x12).
+///
+/// AWE (T317): AC1018 is 104 (0x68), the value at file-header offset 0x0B of every AC1018
+/// drawing AutoCAD saved in the AWE CAD corpus and fixtures (48 files, four releases). With 0
+/// there, AutoCAD 2023 reads the last byte of every OLE2FRAME record (DXF 73) as an older
+/// encoding and reports 2 as 1, although the record bytes are unchanged (R8 of
+/// `docs/qa/roundtrip-fidelity.md`); patching only that byte to 104 made it read 2.
 pub fn dwg_maintenance_version(version: DxfVersion) -> i16 {
     match version {
-        DxfVersion::AC1021 => 25, // 0x19
-        DxfVersion::AC1024 => 30, // 0x1E
-        DxfVersion::AC1027 => 29, // 0x1D
-        DxfVersion::AC1032 => 4,  // 0x04
+        DxfVersion::AC1018 => 104, // 0x68, AWE (T317)
+        DxfVersion::AC1021 => 25,  // 0x19
+        DxfVersion::AC1024 => 30,  // 0x1E
+        DxfVersion::AC1027 => 29,  // 0x1D
+        DxfVersion::AC1032 => 4,   // 0x04
         _ => 0,
     }
 }
@@ -170,6 +177,14 @@ fn julian_from_f64(julian: f64) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t317_ac1018_maintenance_version_matches_autocad() {
+        // AWE (T317): R8, OLE2FRAME DXF 73 read back as 1 by AutoCAD when this was 0.
+        assert_eq!(dwg_maintenance_version(DxfVersion::AC1018), 0x68);
+        let data = write_aux_header(DxfVersion::AC1018, &HeaderVariables::default());
+        assert_eq!(&data[3..7], &[25, 0, 0x68, 0]);
+    }
 
     #[test]
     fn test_dwg_internal_version() {

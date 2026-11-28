@@ -89,11 +89,26 @@ impl CadDocument {
             let Some(object) = self.objects.get(&handle) else {
                 continue;
             };
+            // The record's draw order (ACAD_SORTENTS) sits in the same extension
+            // dictionary but belongs to the block's entities, not the graph:
+            // leave it behind rather than refuse the whole graph.
+            if matches!(object, ObjectType::SortEntitiesTable(_)) {
+                continue;
+            }
             let mut object = object.clone();
             if !visit_references(&mut object, &mut |child| pending.push(*child)) {
                 return None;
             }
             objects.push((handle, object));
+        }
+        let kept: HashSet<Handle> = objects.iter().map(|(handle, _)| *handle).collect();
+        for (_, object) in &mut objects {
+            if let ObjectType::Dictionary(d) = object {
+                d.entries.retain(|(_, handle)| {
+                    kept.contains(handle)
+                        || !matches!(self.objects.get(handle), Some(ObjectType::SortEntitiesTable(_)))
+                });
+            }
         }
         let mut xdata: Vec<(Handle, ExtendedData)> = std::iter::once(record)
             .chain(objects.iter().map(|(handle, _)| *handle))

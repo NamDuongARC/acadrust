@@ -114,6 +114,10 @@ pub struct PolygonMesh {
     pub normal: Vector3,
     /// Mesh vertices (M × N grid)
     pub vertices: Vec<PolygonMeshVertex>,
+    /// AWE (T273/R4, R11): the SEQEND record read after the vertices (handle
+    /// and common entity data). `None` for a mesh built in memory.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub seqend: Option<Box<crate::entities::Seqend>>,
 }
 
 impl PolygonMesh {
@@ -130,6 +134,7 @@ impl PolygonMesh {
             elevation: 0.0,
             normal: Vector3::UNIT_Z,
             vertices: Vec::new(),
+            seqend: None,
         }
     }
 

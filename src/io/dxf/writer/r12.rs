@@ -1034,7 +1034,8 @@ impl<'a, W: DxfStreamWriter> R12Writer<'a, W> {
         };
         self.writer.write_entity_type("INSERT")?;
         self.common(&i.common, paper)?;
-        if !i.attributes.is_empty() {
+        // AWE (T72/S1): an INSERT read with a SEQEND but no ATTRIB keeps both.
+        if i.attributes_follow() {
             self.writer.write_i16(66, 1)?;
         }
         self.writer.write_string(2, &name)?;
@@ -1056,7 +1057,7 @@ impl<'a, W: DxfStreamWriter> R12Writer<'a, W> {
             self.writer.write_double(45, i.row_spacing)?;
         }
         self.normal(i.normal)?;
-        if !i.attributes.is_empty() {
+        if i.attributes_follow() {
             for a in &i.attributes {
                 self.write_attrib(a, paper)?;
             }

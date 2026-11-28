@@ -444,7 +444,37 @@ impl<'a> DwgObjectWriter<'a> {
                 self.write_render_settings_data(value, false, predefined);
             }
             ClassObjectData::MentalRayRenderSettings(value) => {
-                self.write_render_settings_data(&value.base, false, false);
+                // AWE (T72/S4): the reader lowers the stored class version by
+                // one only for R2013+ files, so a MENTALRAYRENDERSETTINGS read
+                // from an older DWG holds the stored value itself. AutoCAD keeps
+                // that value when it saves such a drawing as R2013+ (c001: 2 in
+                // the 2004 file and in AutoCAD's 2018 copy); adding one wrote 3,
+                // and AutoCAD 2023 refuses a drawing with that record.
+                let source_pre_r2013 = self
+                    .document
+                    .dwg_source_version
+                    .is_some_and(|v| v < crate::types::DxfVersion::AC1027);
+                // AWE (T319): the other way round, a record read from an R2013+
+                // file holds the stored value minus one, and a save below R2013
+                // wrote that (1). The reference application writes the stored
+                // value (2) in its own 2004 copy of an R2013 drawing and refuses
+                // the AWE 2004 file (corpus G0 c066, ErrorStatus=53); deleting
+                // only this object makes it open.
+                let source_r2013_plus = self
+                    .document
+                    .dwg_source_version
+                    .is_some_and(|v| v >= crate::types::DxfVersion::AC1027);
+                if source_pre_r2013 && self.version.r2013_plus(self.dxf_version) {
+                    let mut base = value.base.clone();
+                    base.class_version -= 1;
+                    self.write_render_settings_data(&base, false, false);
+                } else if source_r2013_plus && !self.version.r2013_plus(self.dxf_version) {
+                    let mut base = value.base.clone();
+                    base.class_version += 1;
+                    self.write_render_settings_data(&base, false, false);
+                } else {
+                    self.write_render_settings_data(&value.base, false, false);
+                }
                 self.writer.write_bit_long(value.version);
                 self.writer.write_bit_long(value.sampling_min);
                 self.writer.write_bit_long(value.sampling_max);

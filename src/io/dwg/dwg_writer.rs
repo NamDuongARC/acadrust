@@ -74,7 +74,16 @@ impl DwgWriter {
         prepare_table_keys(&mut prepared);
         prepare_active_viewport_elevation(&mut prepared);
         prepare_roundtrip_records(&mut prepared);
+        // AWE (T274/R5, R6): roundtrip EED lifted into R2007+ fields.
+        crate::io::dwg::roundtrip_eed::prepare_for_save(&mut prepared);
         prepare_book_colors(&mut prepared)?;
+        prepare_pre_r2000_upgrade(&mut prepared);
+        // AWE (T293): an R2013+ associative network written in the pre-R2013
+        // layout (parameters back on the action body).
+        crate::io::dwg::assoc_downgrade::prepare_for_save(&mut prepared);
+        // AWE (T140/V1): pre-R2007 lock position lives in `AcDbAttr` EED.
+        let target = prepared.version;
+        crate::io::attribute_lock::prepare_for_save(&mut prepared, target, false);
         let document = prepared.as_ref();
         let perf = std::env::var_os("PERF").is_some();
         let started = web_time::Instant::now();
@@ -165,6 +174,7 @@ impl DwgWriter {
         prepare_active_viewport_elevation(&mut prepared);
         prepare_roundtrip_records(&mut prepared);
         prepare_book_colors(&mut prepared)?;
+        prepare_pre_r2000_upgrade(&mut prepared);
         write_ac21_impl(&mut output, prepared.as_ref(), document.version, true)
     }
 
@@ -267,18 +277,21 @@ fn validate_unknown_records(document: &CadDocument) -> Result<()> {
     }
     for object in document.objects.values() {
         if let crate::objects::ObjectType::Arch(object) = object {
-            if object.raw_dwg_data.is_none()
-                || object
-                    .raw_dwg_version
-                    .is_some_and(|version| version != document.version)
-                || document.version == DxfVersion::AC1009
-            {
+            if object.raw_dwg_data.is_none() || document.version == DxfVersion::AC1009 {
                 return Err(DxfError::NotImplemented(format!(
                     "Cannot encode Arch object {} at handle {} as DWG {:?}: compatible raw DWG data is required",
                     object.dxf_name, object.handle, document.version
                 )));
             }
-            DwgObjectWriter::validate_architecture_object(object, document.version)?;
+            // AWE (T275/E2): bytes from another version are written as a proxy
+            // object, or left out when they cannot be kept
+            // (`CadDocument::custom_object_saves` reports which).
+            if object
+                .raw_dwg_version
+                .is_none_or(|version| version == document.version)
+            {
+                DwgObjectWriter::validate_architecture_object(object, document.version)?;
+            }
         }
         if let crate::objects::ObjectType::DynamicBlock(value) = object {
             if let crate::objects::DynamicBlockData::PropertiesTable(table) = &value.data {
@@ -306,14 +319,13 @@ fn validate_unknown_records(document: &CadDocument) -> Result<()> {
             type_name,
             handle,
             raw_dwg_data,
-            raw_dwg_version,
             ..
         } = object
         {
-            if raw_dwg_data.is_none()
-                || raw_dwg_version.is_some_and(|version| version != document.version)
-                || document.version == DxfVersion::AC1009
-            {
+            // AWE (T275/E2): bytes from another version no longer block the
+            // save; the writer keeps the object as a proxy, or leaves it out
+            // when it cannot be kept (`CadDocument::custom_object_saves`).
+            if raw_dwg_data.is_none() || document.version == DxfVersion::AC1009 {
                 return Err(DxfError::NotImplemented(format!(
                     "Cannot encode custom object {type_name} at handle {handle} as DWG {:?}: compatible raw DWG data is required",
                     document.version
@@ -322,6 +334,215 @@ fn validate_unknown_records(document: &CadDocument) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// AWE (T275/E1a): complete the R2000 database objects an R13/R14 source
+/// never had, when it is saved as R2000 or later.
+///
+/// R13/R14 drawings have no layout for paper space, no `ACAD_PLOTSTYLENAME`
+/// dictionary and no plot style on their layers; the reader only adds the
+/// model layout. Every R2000+ drawing a CAD host writes has all of them, and
+/// one without them is not opened. The output copy gets:
+///
+/// - an empty `ACAD_PLOTSETTINGS` dictionary;
+/// - `ACAD_PLOTSTYLENAME` with its `Normal` placeholder as the default, and
+///   that placeholder as the plot style of every layer that names none;
+/// - a layout for each paper-space record without one (`Layout1`,
+///   `Layout2`…), with the header's paper-space limits and extents;
+/// - the class entries of those objects.
+///
+/// Documents from R2000+ or from DXF are left as they are.
+pub(crate) fn prepare_pre_r2000_upgrade(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    use crate::objects::{Dictionary, DictionaryWithDefault, Layout, ObjectType, PlaceHolder};
+    let from_pre_r2000 = matches!(
+        document.dwg_source_version,
+        Some(DxfVersion::AC1012 | DxfVersion::AC1014)
+    );
+    if !from_pre_r2000 || document.version < DxfVersion::AC1015 {
+        return;
+    }
+    let root = document.header.named_objects_dict_handle;
+    let Some(ObjectType::Dictionary(root_dictionary)) = document.objects.get(&root) else {
+        return;
+    };
+    let member = |name: &str| {
+        root_dictionary
+            .get(name)
+            .filter(|handle| !handle.is_null() && document.objects.contains_key(handle))
+    };
+    let plot_settings = member("ACAD_PLOTSETTINGS");
+    let plot_styles = member("ACAD_PLOTSTYLENAME");
+    let layouts = member("ACAD_LAYOUT").filter(|handle| {
+        matches!(
+            document.objects.get(handle),
+            Some(ObjectType::Dictionary(_))
+        )
+    });
+    let laid_out: std::collections::HashSet<Handle> = document
+        .objects
+        .values()
+        .filter_map(|object| match object {
+            ObjectType::Layout(layout) => Some(layout.block_record),
+            _ => None,
+        })
+        .collect();
+    let bare_paper_spaces: Vec<Handle> = document
+        .block_records
+        .iter()
+        .filter(|record| record.is_paper_space() && !laid_out.contains(&record.handle))
+        .map(|record| record.handle)
+        .collect();
+    let default_style = plot_styles.and_then(|handle| match document.objects.get(&handle) {
+        Some(ObjectType::DictionaryWithDefault(dictionary)) => Some(dictionary.default_handle),
+        _ => None,
+    });
+    let layer_needs_style = document.layers.iter().any(|layer| {
+        layer.plotstyle_handle.is_null() || !document.objects.contains_key(&layer.plotstyle_handle)
+    });
+    if plot_settings.is_some()
+        && plot_styles.is_some()
+        && (layouts.is_none() || bare_paper_spaces.is_empty())
+        && (!layer_needs_style || default_style.is_none())
+    {
+        return;
+    }
+
+    let document = document.to_mut();
+    document.synchronize_handle_allocator();
+    let mut add_to_root = Vec::new();
+    if plot_settings.is_none() {
+        let mut dictionary = Dictionary::new();
+        dictionary.handle = document.allocate_handle();
+        dictionary.owner = root;
+        add_to_root.push(("ACAD_PLOTSETTINGS", dictionary.handle));
+        document.header.acad_plotsettings_dict_handle = dictionary.handle;
+        document
+            .objects
+            .insert(dictionary.handle, ObjectType::Dictionary(dictionary));
+    }
+    let default_style = match plot_styles {
+        Some(_) => default_style.filter(|handle| document.objects.contains_key(handle)),
+        None => {
+            let mut dictionary = DictionaryWithDefault::new();
+            dictionary.handle = document.allocate_handle();
+            dictionary.owner = root;
+            let mut normal = PlaceHolder::new();
+            normal.handle = document.allocate_handle();
+            normal.owner = dictionary.handle;
+            dictionary.default_handle = normal.handle;
+            dictionary
+                .entries
+                .push(("Normal".to_string(), normal.handle));
+            add_to_root.push(("ACAD_PLOTSTYLENAME", dictionary.handle));
+            document.header.acad_plotstylename_dict_handle = dictionary.handle;
+            let default = normal.handle;
+            document
+                .objects
+                .insert(normal.handle, ObjectType::PlaceHolder(normal));
+            document.objects.insert(
+                dictionary.handle,
+                ObjectType::DictionaryWithDefault(dictionary),
+            );
+            Some(default)
+        }
+    };
+    if let Some(ObjectType::Dictionary(root_dictionary)) = document.objects.get_mut(&root) {
+        for (name, handle) in add_to_root {
+            root_dictionary.add_entry(name, handle);
+        }
+    }
+    if let Some(style) = default_style {
+        let objects = &document.objects;
+        for layer in document.layers.iter_mut() {
+            if layer.plotstyle_handle.is_null() || !objects.contains_key(&layer.plotstyle_handle) {
+                layer.plotstyle_handle = style;
+            }
+        }
+    }
+
+    if let Some(layouts) = layouts {
+        let mut tab_order = document
+            .objects
+            .values()
+            .filter_map(|object| match object {
+                ObjectType::Layout(layout) => Some(layout.tab_order),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        for record in bare_paper_spaces {
+            let mut number = 1;
+            let name = loop {
+                let candidate = format!("Layout{number}");
+                let taken = matches!(
+                    document.objects.get(&layouts),
+                    Some(ObjectType::Dictionary(dictionary)) if dictionary.get(&candidate).is_some()
+                );
+                if !taken {
+                    break candidate;
+                }
+                number += 1;
+            };
+            tab_order += 1;
+            let mut layout = Layout::new(name);
+            layout.handle = document.allocate_handle();
+            layout.owner = layouts;
+            layout.tab_order = tab_order;
+            layout.block_record = record;
+            let header = &document.header;
+            layout.min_limits = (
+                header.paper_space_limits_min.x,
+                header.paper_space_limits_min.y,
+            );
+            layout.max_limits = (
+                header.paper_space_limits_max.x,
+                header.paper_space_limits_max.y,
+            );
+            layout.insertion_base = (
+                header.paper_space_insertion_base.x,
+                header.paper_space_insertion_base.y,
+                header.paper_space_insertion_base.z,
+            );
+            layout.min_extents = (
+                header.paper_space_extents_min.x,
+                header.paper_space_extents_min.y,
+                header.paper_space_extents_min.z,
+            );
+            layout.max_extents = (
+                header.paper_space_extents_max.x,
+                header.paper_space_extents_max.y,
+                header.paper_space_extents_max.z,
+            );
+            if let Some(ObjectType::Dictionary(dictionary)) = document.objects.get_mut(&layouts) {
+                dictionary.add_entry(layout.name.clone(), layout.handle);
+            }
+            if let Some(block) = document
+                .block_records
+                .iter_mut()
+                .find(|r| r.handle == record)
+            {
+                block.layout = layout.handle;
+            }
+            document
+                .objects
+                .insert(layout.handle, ObjectType::Layout(layout));
+        }
+    }
+
+    let defaults = crate::classes::default_classes();
+    for name in ["ACDBDICTIONARYWDFLT", "ACDBPLACEHOLDER", "LAYOUT"] {
+        if document.classes.contains(name) {
+            continue;
+        }
+        if let Some(mut class) = defaults
+            .iter()
+            .find(|class| class.dxf_name.eq_ignore_ascii_case(name))
+            .cloned()
+        {
+            class.class_number = 0;
+            document.classes.add_or_update(class);
+        }
+    }
 }
 
 fn prepare_book_colors(document: &mut std::borrow::Cow<'_, CadDocument>) -> Result<()> {
@@ -888,11 +1109,65 @@ fn prepare_legacy_classes(document: &mut CadDocument) {
     let field_classes = field_classes
         .iter()
         .map(|name| std::borrow::Cow::Owned(name.to_string()));
+    // AWE (T293): an array action body names its parameter class
+    // (`AcDbAssocArrayPathParameters`…) inside its record instead of being an
+    // object of that class. The reference application keeps that class entry
+    // when it saves an R2013+ drawing as 2004; keep it too.
+    let embedded_classes: Vec<String> = objects_in_handle_order(document)
+        .into_iter()
+        .filter_map(|(_, object)| match object {
+            crate::objects::ObjectType::Associative(value) => match &value.data {
+                crate::objects::AssociativeData::ArrayActionBody(body) => {
+                    Some(body.parameter_block.as_str())
+                }
+                crate::objects::AssociativeData::ArrayModifyActionBody(body) => {
+                    Some(body.body.parameter_block.as_str())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| {
+            document
+                .classes
+                .iter()
+                .find(|class| class.cpp_class_name.eq_ignore_ascii_case(name))
+                .map(|class| class.dxf_name.clone())
+        })
+        .collect();
+    let embedded_classes = embedded_classes.into_iter().map(std::borrow::Cow::Owned);
+    // AWE (T293): a proxy object whose subclass text names no class in the
+    // table (an R2018 source writes e.g. `cn:AcDbRapidRTRenderSettings`) is
+    // tied to its class by number only. Keep that class, found by the number
+    // in the source table, and renumber the proxy below; otherwise the
+    // legacy table dropped the class and the proxy named another class or none
+    // (corpus G0 `c010`).
+    let proxy_classes: Vec<(crate::types::Handle, String)> = objects_in_handle_order(document)
+        .into_iter()
+        .filter_map(|(handle, object)| match object {
+            crate::objects::ObjectType::ProxyObject(proxy)
+                if document.classes.get_by_name(&proxy.dxf_subclass).is_none() =>
+            {
+                document
+                    .classes
+                    .iter()
+                    .find(|class| i32::from(class.class_number) == proxy.class_id)
+                    .map(|class| (handle, class.dxf_name.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let proxy_class_names: Vec<String> =
+        proxy_classes.iter().map(|(_, name)| name.clone()).collect();
+    let proxy_class_names = proxy_class_names.into_iter().map(std::borrow::Cow::Owned);
     let mut seen = std::collections::HashSet::new();
     let required: Vec<_> = entity_classes
         .map(std::borrow::Cow::Borrowed)
         .chain(object_classes)
         .chain(field_classes)
+        .chain(embedded_classes)
+        .chain(proxy_class_names)
         .filter_map(|name| document.classes.get_by_name(&name).cloned())
         .filter(|class| seen.insert(class.dxf_name.to_ascii_uppercase()))
         .collect();
@@ -902,6 +1177,17 @@ fn prepare_legacy_classes(document: &mut CadDocument) {
         if !document.classes.contains(&class.dxf_name) {
             class.class_number = 0;
             document.classes.add_or_update(class);
+        }
+    }
+    // AWE (T293): the proxies above take their class's number in the new table.
+    for (handle, name) in proxy_classes {
+        let Some(number) = document.classes.get_by_name(&name).map(|c| c.class_number) else {
+            continue;
+        };
+        if let Some(crate::objects::ObjectType::ProxyObject(proxy)) =
+            document.objects.get_mut(&handle)
+        {
+            proxy.class_id = i32::from(number);
         }
     }
 }
@@ -2665,6 +2951,105 @@ mod tests {
         assert_ne!(edited.raw_records[&handle.value()].1.data, original);
         assert_eq!(edited.objects[&handle], source.objects[&handle]);
     }
+    /// AWE (T292): an LSDEFINITION whose record holds more than the model
+    /// reads (here: 64 bits after the modeled fields) keeps its source bytes
+    /// on a save to the same version, and an edit is still written.
+    #[test]
+    fn unchanged_dgn_line_style_keeps_source_bytes_without_hiding_edits() {
+        use crate::classes::DxfClass;
+        use crate::objects::{
+            DgnLineStyleData, DgnLineStyleObject, ObjectType, ProxyObjectReference, ProxyPayload,
+            ProxyReferenceKind,
+        };
+        use crate::DwgReader;
+        use std::io::Cursor;
+
+        // Definition fields as the reader takes them, then an unmodeled tail.
+        let mut bits: Vec<bool> = Vec::new();
+        let mut push = |pattern: &str| bits.extend(pattern.chars().map(|c| c == '1'));
+        // AWE (T319): field order of the reference application's records.
+        push("10"); // version: BL 0
+        push("10"); // style number: BL 0
+        push("01"); // unit_definition: BD 1.0
+        push("10"); // units_type: BL 0
+        push("01"); // unit_scale: BD 1.0
+        push("00000"); // continuous / element / physical / scale independent / snappable
+        push("10"); // description: BS 0 (empty)
+        for _ in 0..16 {
+            push("00010001"); // component uid: 16 x 0x11
+        }
+        for byte in [0xA7u8, 0x29, 0x2C, 0x3E, 0x51, 0x96, 0xD4, 0x0B] {
+            push(&format!("{byte:08b}"));
+        }
+        let mut data = vec![0u8; bits.len().div_ceil(8)];
+        for (index, bit) in bits.iter().enumerate() {
+            if *bit {
+                data[index / 8] |= 0x80 >> (index % 8);
+            }
+        }
+
+        let mut doc = CadDocument::new();
+        doc.classes
+            .add_or_update(DxfClass::new("LSDEFINITION", "AcDbLSDefinition"));
+        let root = doc.header.named_objects_dict_handle;
+        let handle = doc.allocate_handle();
+        doc.objects.insert(
+            handle,
+            ObjectType::DgnLineStyle(DgnLineStyleObject {
+                handle,
+                owner: root,
+                reactors: vec![root],
+                xdictionary_handle: None,
+                data: DgnLineStyleData::Registered {
+                    dxf_name: "LSDEFINITION".into(),
+                    properties: Vec::new(),
+                    payload: ProxyPayload::from_bits(&data, bits.len() as u32),
+                    object_ids: vec![ProxyObjectReference {
+                        handle: Handle::NULL,
+                        kind: ProxyReferenceKind::HardPointer,
+                    }],
+                },
+            }),
+        );
+        if let Some(ObjectType::Dictionary(dictionary)) = doc.objects.get_mut(&root) {
+            dictionary.add_entry("AWE_T292_LSDEF", handle);
+        }
+        doc.version = DxfVersion::AC1018;
+
+        let mut source =
+            DwgReader::from_stream(Cursor::new(DwgWriter::write_to_vec(&doc).unwrap()))
+                .read()
+                .unwrap();
+        let Some(ObjectType::DgnLineStyle(read)) = source.objects.get(&handle) else {
+            panic!("LSDEFINITION missing")
+        };
+        assert!(
+            matches!(read.data, DgnLineStyleData::Definition { unit_scale, .. } if unit_scale == 1.0),
+            "{:?}",
+            read.data
+        );
+        let original = source.raw_records[&handle.value()].1.data.clone();
+
+        let saved = DwgReader::from_stream(Cursor::new(DwgWriter::write_to_vec(&source).unwrap()))
+            .read()
+            .unwrap();
+        assert_eq!(saved.raw_records[&handle.value()].1.data, original);
+        assert_eq!(saved.objects[&handle], source.objects[&handle]);
+
+        let Some(ObjectType::DgnLineStyle(definition)) = source.objects.get_mut(&handle) else {
+            panic!("LSDEFINITION missing")
+        };
+        let DgnLineStyleData::Definition { unit_scale, .. } = &mut definition.data else {
+            panic!("not a definition")
+        };
+        *unit_scale = 2.0;
+        let edited = DwgReader::from_stream(Cursor::new(DwgWriter::write_to_vec(&source).unwrap()))
+            .read()
+            .unwrap();
+        assert_ne!(edited.raw_records[&handle.value()].1.data, original);
+        assert_eq!(edited.objects[&handle], source.objects[&handle]);
+    }
+
     #[test]
     fn acds_record_table_indexes_each_length_prefixed_blob() {
         for count in [1, 2, 7, 8, 16] {

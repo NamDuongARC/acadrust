@@ -432,6 +432,11 @@ pub struct PolyfaceMesh {
     pub faces: Vec<PolyfaceFace>,
     /// SEQEND handle (for DXF/DWG compatibility).
     pub seqend_handle: Option<Handle>,
+    /// AWE (T273/R11): common entity data of the SEQEND read from the file
+    /// (layer, color, linetype, lineweight…). `seqend_handle` stays the source
+    /// of its handle. `None` when built in memory.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub seqend: Option<Box<crate::entities::Seqend>>,
 }
 
 impl PolyfaceMesh {
@@ -458,6 +463,7 @@ impl PolyfaceMesh {
             vertices: Vec::new(),
             faces: Vec::new(),
             seqend_handle: None,
+            seqend: None,
         }
     }
 

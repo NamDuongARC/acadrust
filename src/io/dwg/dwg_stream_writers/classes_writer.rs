@@ -82,7 +82,7 @@ pub fn write_classes_with_encoding(
             writer.write_bit_short(c.class_number);
             writer.write_bit_short(c.proxy_flags.0 as i16);
             writer.write_variable_text(&c.application_name);
-            writer.write_variable_text(&c.cpp_class_name);
+            writer.write_variable_text(cpp_class_name(c));
             writer.write_variable_text(&c.dxf_name);
             writer.write_bit(c.was_zombie);
             writer.write_bit_short(c.item_class_id);
@@ -114,7 +114,7 @@ pub fn write_classes_with_encoding(
             writer.write_bit_short(c.class_number);
             writer.write_bit_short(c.proxy_flags.0 as i16);
             writer.write_variable_text(&c.application_name);
-            writer.write_variable_text(&c.cpp_class_name);
+            writer.write_variable_text(cpp_class_name(c));
             writer.write_variable_text(&c.dxf_name);
             writer.write_bit(c.was_zombie);
             writer.write_bit_short(c.item_class_id);
@@ -262,5 +262,20 @@ mod tests {
             "CRC mismatch: got 0x{:04X}, expected 0x{:04X}",
             actual_crc, expected_crc
         );
+    }
+}
+
+/// C++ class name written to the class table. Earlier versions of this
+/// crate named the rotate action class after its DXF subclass marker
+/// (`AcDbBlockRotationAction`); AutoCAD knows the class as
+/// `AcDbBlockRotateAction` and reads every rotate action of such a file as a
+/// proxy object, so the block stops being dynamic. Write the real name.
+fn cpp_class_name(c: &crate::classes::DxfClass) -> &str {
+    if c.dxf_name.eq_ignore_ascii_case("BLOCKROTATEACTION")
+        && c.cpp_class_name == "AcDbBlockRotationAction"
+    {
+        "AcDbBlockRotateAction"
+    } else {
+        &c.cpp_class_name
     }
 }

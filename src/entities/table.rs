@@ -1113,6 +1113,154 @@ impl TableCell {
         std::borrow::Cow::Owned(cell)
     }
 
+    /// AWE (T305): the cell in the flat pre-R2010 layout, the inverse of
+    /// [`Self::binary_layout`].
+    ///
+    /// A cell read from the R2010+ layout (TABLECONTENT) keeps its style
+    /// override word in [`CellStylePropertyFlags`] bits (for instance
+    /// `0x63C10`: alignment, four margins, both spacings). Written as they are,
+    /// those bits name text style and border overrides in the flat layout and
+    /// reach past its last bit (`0x2000`), and AutoCAD rejects the drawing
+    /// (`ErrorStatus=53`, corpus c012 saved as 2004). AutoCAD writes such a
+    /// cell with the flat override bits instead: alignment (`0x01`), fill
+    /// (`0x02`/`0x04`), content colour (`0x08`), text style (`0x10`), text
+    /// height (`0x20`) and the border colour/line-weight bits, taking each
+    /// value from the content format first, then the cell, row and column
+    /// styles (observed on c012: a merged cell with no content takes the row's
+    /// text height). Margins, spacing, rotation and the other R2010-only
+    /// overrides have no flat equivalent and are left out
+    /// ([`Self::legacy_layout_loses`]).
+    ///
+    /// A cell already in the flat layout is returned as it is.
+    pub fn legacy_layout(
+        &self,
+        row: Option<&CellStyle>,
+        column: Option<&CellStyle>,
+    ) -> std::borrow::Cow<'_, TableCell> {
+        use CellStylePropertyFlags as P;
+        if self.style.as_ref().is_some_and(|s| s.legacy_override_bits) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let own = self.style.as_ref();
+        let row = row.filter(|s| !s.legacy_override_bits);
+        let column = column.filter(|s| !s.legacy_override_bits);
+        let styles = [own, row, column];
+        let pick = |property: P| styles.iter().flatten().copied().find(|s| s.sets(property));
+        let content = self.contents.first();
+        let content_sets = |property: P| {
+            content
+                .filter(|c| (c.format_override_flags as u32) & property.bits() == property.bits())
+        };
+        let mut legacy = CellStyle::new();
+        legacy.legacy_override_bits = true;
+        let mut flags = 0i32;
+        if let Some(c) = content_sets(P::ALIGNMENT) {
+            flags |= 0x01;
+            legacy.alignment = c.alignment;
+        } else if let Some(s) = pick(P::ALIGNMENT) {
+            flags |= 0x01;
+            legacy.alignment = s.alignment;
+        }
+        if let Some(s) = pick(P::BACKGROUND_COLOR) {
+            flags |= 0x02;
+            legacy.fill_enabled = s.fill_enabled;
+            if s.fill_enabled {
+                flags |= 0x04;
+                legacy.background_color = s.background_color;
+            }
+        }
+        if let Some(c) = content_sets(P::CONTENT_COLOR) {
+            flags |= 0x08;
+            legacy.content_color = c.color;
+        } else if let Some(s) = pick(P::CONTENT_COLOR) {
+            flags |= 0x08;
+            legacy.content_color = s.content_color;
+        }
+        if let Some(c) = content_sets(P::TEXT_STYLE) {
+            flags |= 0x10;
+            legacy.text_style_handle = c.text_style_handle;
+            legacy.text_style_name = c.text_style_name.clone();
+        } else if let Some(s) = pick(P::TEXT_STYLE) {
+            flags |= 0x10;
+            legacy.text_style_handle = s.text_style_handle;
+            legacy.text_style_name = s.text_style_name.clone();
+        }
+        if let Some(c) = content_sets(P::TEXT_HEIGHT) {
+            flags |= 0x20;
+            legacy.text_height = c.text_height;
+        } else if let Some(s) = pick(P::TEXT_HEIGHT) {
+            flags |= 0x20;
+            legacy.text_height = s.text_height;
+        }
+        if let Some(s) = own {
+            let sources = [
+                (0x40, 0x400, &s.top_border),
+                (0x80, 0x800, &s.right_border),
+                (0x100, 0x1000, &s.bottom_border),
+                (0x200, 0x2000, &s.left_border),
+            ];
+            let targets = [
+                &mut legacy.top_border,
+                &mut legacy.right_border,
+                &mut legacy.bottom_border,
+                &mut legacy.left_border,
+            ];
+            for ((color_bit, weight_bit, border), target) in sources.into_iter().zip(targets) {
+                if border.override_flags.contains(BorderPropertyFlags::COLOR) {
+                    flags |= color_bit;
+                    target.color = border.color;
+                }
+                if border.override_flags.intersects(
+                    BorderPropertyFlags::LINE_WEIGHT | BorderPropertyFlags::INVISIBILITY,
+                ) {
+                    flags |= weight_bit;
+                    target.line_weight = border.line_weight;
+                    target.invisible = border.invisible;
+                }
+            }
+        }
+        if own.is_none() && flags == 0 {
+            // Nothing to override: keep the cell as it is (no style block),
+            // as a table built in memory is written today.
+            return std::borrow::Cow::Borrowed(self);
+        }
+        legacy.override_flags = flags;
+        legacy.property_flags = legacy_override_properties(flags);
+        let mut cell = self.clone();
+        cell.style = Some(legacy);
+        std::borrow::Cow::Owned(cell)
+    }
+
+    /// AWE (T305): `true` when [`Self::legacy_layout`] cannot keep part of
+    /// this R2010+ cell: more than one content, a field (written as its cached
+    /// text), or a style or content-format override with no flat equivalent
+    /// (margins, spacing, rotation, scale, layout, merge-all, flow).
+    pub fn legacy_layout_loses(&self) -> bool {
+        use CellStylePropertyFlags as P;
+        const KEPT: P = P::ALIGNMENT
+            .union(P::CONTENT_COLOR)
+            .union(P::TEXT_STYLE)
+            .union(P::TEXT_HEIGHT)
+            .union(P::BACKGROUND_COLOR);
+        // The flat cell holds the formatted text, so data type and format are
+        // not lost.
+        const CONTENT_KEPT: P = KEPT.union(P::DATA_TYPE).union(P::DATA_FORMAT);
+        if self.style.as_ref().is_some_and(|s| s.legacy_override_bits) {
+            return false;
+        }
+        self.contents.len() > 1
+            || self.contents.iter().any(|c| {
+                c.content_type == TableCellContentType::Field
+                    || !P::from_bits_truncate(c.format_override_flags as u32)
+                        .difference(CONTENT_KEPT)
+                        .is_empty()
+            })
+            || self
+                .style
+                .as_ref()
+                .is_some_and(|s| !s.overridden().difference(KEPT).is_empty())
+    }
+
     pub fn set_text(&mut self, s: &str) {
         // Typed text keeps the content's format and is stored as a string
         // value with the flags the reference writes for typed text (6).
@@ -1920,6 +2068,17 @@ impl Table {
             dwg_unknown_long2: 0,
             dwg_unknown_short: 38,
         }
+    }
+
+    /// AWE (T305): number of cells a pre-R2010 DWG save writes without part of
+    /// their R2010+ data ([`TableCell::legacy_layout_loses`]). The anonymous
+    /// `*T` block, which draws the table, is written unchanged.
+    pub fn legacy_layout_losses(&self) -> usize {
+        self.rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .filter(|cell| cell.legacy_layout_loses())
+            .count()
     }
 
     /// Returns the number of rows.

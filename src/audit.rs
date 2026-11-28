@@ -153,6 +153,7 @@ pub enum RepairAction {
     ReindexObject { old: Handle, new: Handle },
     RepairBlockOwners { count: usize },
     SynchronizeHandleAllocator,
+    RecreateMissingBlocks { count: usize },
 }
 
 #[derive(Debug, Clone, PartialEq)]

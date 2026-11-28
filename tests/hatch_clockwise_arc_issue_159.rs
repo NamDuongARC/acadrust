@@ -3,6 +3,11 @@
 //! (libviprs/acadsharp-rs-tests#159). The writer put the raw angles, and the reader took them
 //! raw, so the pair round-tripped and AutoCAD, ezdxf and anything else saw the other half of
 //! the circle.
+//!
+//! AWE (T140/V3): the file convention above holds, and it holds in DWG too (the same numbers in
+//! both). The model keeps the stored (mirrored) angles, as the DWG reader/writer and
+//! `transform.rs` do, so the DXF writer and reader now copy them unchanged. The tests below
+//! check the same file contents with model values in that convention.
 
 use acadrust::document::CadDocument;
 use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, CircularArcEdge};
@@ -57,8 +62,9 @@ fn read_back(bytes: Vec<u8>) -> (f64, f64, bool) {
 
 #[test]
 fn issue_159_a_clockwise_arc_edge_is_stored_with_complementary_angles() {
-    // Clockwise from 90 to 270 degrees: the right half of the circle.
-    let bytes = DxfWriter::new(&doc_with(FRAC_PI_2, 3.0 * FRAC_PI_2, false))
+    // Clockwise from 90 to 270 degrees: the right half of the circle. AWE (T140/V3): the
+    // model holds the stored angles, 270 and 90.
+    let bytes = DxfWriter::new(&doc_with(1.5 * PI, FRAC_PI_2, false))
         .write_to_vec()
         .unwrap();
     let (s, e) = stored_angles(&bytes);
@@ -87,7 +93,8 @@ fn issue_159_a_dxf_that_autocad_would_write_reads_as_the_same_arc() {
     let edited = format!("{}\n 73\n     0\n{}", &text[..flag], &text[flag + "\n 73\n     1\n".len()..]);
     let (s, e, ccw) = read_back(edited.into_bytes());
     assert!(!ccw, "the flag is 0");
-    assert!((s - FRAC_PI_2).abs() < 1e-9 && (e - 1.5 * PI).abs() < 1e-9, "read {s} {e}");
+    // AWE (T140/V3): read as stored, 270 and 90 (the model's convention, as from DWG).
+    assert!((s - 1.5 * PI).abs() < 1e-9 && (e - FRAC_PI_2).abs() < 1e-9, "read {s} {e}");
 }
 
 #[test]

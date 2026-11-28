@@ -256,56 +256,83 @@ fn broken_common_metadata_and_wrong_handles_still_fail_strict_reads() {
 }
 
 #[test]
-fn failsafe_keeps_a_framed_object_and_returns_the_decode_error() {
+fn framed_custom_objects_are_kept_with_a_warning_in_strict_and_failsafe_reads() {
+    // AWE (T276, E8): a custom object AWE cannot decode no longer fails a
+    // strict read. Like an AutoCAD proxy it is kept as raw data, with a
+    // warning, when its framing and common data are valid.
     let (source, healthy, auxiliary, ..) =
         auxiliary_fixture(DxfVersion::AC1032, "CONTEXTDATAMANAGER", 540, false, false);
     let bytes = DwgWriter::write_to_vec(&source).unwrap();
-    let strict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        DwgReader::from_stream(Cursor::new(bytes.clone())).read()
-    }))
-    .expect("strict read must not panic");
-    let error = strict
-        .expect_err("strict read reports the bad record")
-        .to_string();
-    assert!(error.starts_with("Parse error:"), "{error}");
-    assert!(!error.contains("panicked"), "{error}");
-
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        DwgReader::from_stream_with_options(Cursor::new(bytes), DwgReadOptions::failsafe())
-            .read_with_stats()
-    }))
-    .expect("failsafe read must not panic")
-    .expect("failsafe returns the drawing");
-    assert!(outcome.document.get_entity(healthy).is_some());
-    assert!(matches!(
-        outcome.document.objects.get(&auxiliary),
-        Some(ObjectType::Unknown { type_name, raw_dwg_data: Some(_), .. })
-            if type_name == "CONTEXTDATAMANAGER"
-    ));
-    assert!(outcome.stats.diagnostics.iter().any(|diagnostic| {
-        diagnostic.record_handle == Some(auxiliary.value())
-            && diagnostic.message.contains("CONTEXTDATAMANAGER")
-            && !diagnostic.message.contains("panicked")
-    }));
-    assert_eq!(outcome.stats.skipped_source_records, 0);
+    for options in [DwgReadOptions::default(), DwgReadOptions::failsafe()] {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            DwgReader::from_stream_with_options(Cursor::new(bytes.clone()), options)
+                .read_with_stats()
+        }))
+        .expect("read must not panic")
+        .expect("the drawing is returned");
+        assert!(outcome.document.get_entity(healthy).is_some());
+        assert!(matches!(
+            outcome.document.objects.get(&auxiliary),
+            Some(ObjectType::Unknown { type_name, raw_dwg_data: Some(_), .. })
+                if type_name == "CONTEXTDATAMANAGER"
+        ));
+        assert!(outcome.stats.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "custom-object-preserved"
+                && diagnostic.record_handle == Some(auxiliary.value())
+                && diagnostic.message.contains("CONTEXTDATAMANAGER")
+                && !diagnostic.message.contains("panicked")
+        }));
+        assert_eq!(outcome.stats.skipped_source_records, 0);
+    }
 }
 
 #[test]
-fn other_known_object_decode_failures_still_fail_strict_reads() {
-    for (name, type_code) in [
-        ("CONTEXTDATAMANAGER", 540),
-        (
-            "LAYER",
-            acadrust::io::dwg::dwg_stream_readers::object_reader::common::OBJ_LAYER,
-        ),
-    ] {
-        let (source, ..) = auxiliary_fixture(DxfVersion::AC1032, name, type_code, false, false);
-        let bytes = DwgWriter::write_to_vec(&source).unwrap();
-        assert!(
-            DwgReader::from_stream(Cursor::new(bytes)).read().is_err(),
-            "{name}"
-        );
-    }
+fn an_unreadable_table_record_its_control_does_not_list_is_a_warning() {
+    // AWE (T276, E8): AutoCAD never uses a LAYER record the LAYER_CONTROL
+    // does not list, so a damaged one no longer forces a recover. Its bytes
+    // are kept for a same-version save.
+    let (source, healthy, record, ..) = auxiliary_fixture(
+        DxfVersion::AC1032,
+        "LAYER",
+        acadrust::io::dwg::dwg_stream_readers::object_reader::common::OBJ_LAYER,
+        false,
+        false,
+    );
+    let bytes = DwgWriter::write_to_vec(&source).unwrap();
+    let outcome = DwgReader::from_stream(Cursor::new(bytes))
+        .read_with_stats()
+        .expect("strict read succeeds");
+    assert!(outcome.document.get_entity(healthy).is_some());
+    assert_eq!(outcome.stats.skipped_source_records, 0);
+    assert!(outcome.stats.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "unlisted-record-unreadable"
+            && diagnostic.record_handle == Some(record.value())
+    }));
+    assert!(outcome.document.is_unlisted_record(record));
+    assert!(outcome
+        .document
+        .layers
+        .iter()
+        .all(|layer| layer.handle != record));
+
+    // A same-version save writes the record back verbatim, still unlisted.
+    let saved = DwgWriter::write_to_vec(&outcome.document).unwrap();
+    let again = DwgReader::from_stream(Cursor::new(saved))
+        .read_with_stats()
+        .expect("strict read of the save succeeds");
+    assert!(again.document.is_unlisted_record(record));
+    assert!(again.stats.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "unlisted-record-unreadable"
+            && diagnostic.record_handle == Some(record.value())
+    }));
+}
+
+#[test]
+fn a_custom_object_with_broken_common_data_still_fails_a_strict_read() {
+    let (source, ..) =
+        auxiliary_fixture(DxfVersion::AC1032, "CONTEXTDATAMANAGER", 540, true, false);
+    let bytes = DwgWriter::write_to_vec(&source).unwrap();
+    assert!(DwgReader::from_stream(Cursor::new(bytes)).read().is_err());
 }
 
 #[test]

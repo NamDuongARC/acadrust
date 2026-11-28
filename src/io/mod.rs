@@ -8,6 +8,7 @@
 //! The top-level re-exports [`DxfReader`], [`DxfWriter`], [`DwgReader`],
 //! and [`DwgWriter`] for quick access.
 
+mod attribute_lock;
 pub mod dwg;
 pub mod dxf;
 mod loft_parameters;

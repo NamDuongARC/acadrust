@@ -269,7 +269,7 @@ pub use tables::{
 
 // Re-export document
 pub use document::{
-    BlockGraph, CadDocument, Preview, PreviewFormat, SemanticEntityV1, SemanticInventoryV1,
+    BlockGraph, CadDocument, Preview, PreviewFormat, RecordSideData, SemanticEntityV1, SemanticInventoryV1,
     SemanticNodeV1, SemanticObjectV1, SemanticPartV1, SemanticReferenceV1,
     SemanticRelationshipKindV1, SemanticTableRecordV1, SolidHistoryGraph,
     SEMANTIC_INVENTORY_VERSION,
@@ -277,7 +277,10 @@ pub use document::{
 pub use layer_state::{LayerState, LayerStateLayer, LayerStateMask};
 
 // Re-export I/O types
-pub use io::dwg::{DwgReadOptions, DwgReader, DwgWriter, MeshFaceBudget};
+pub use io::dwg::{
+    CustomObjectDropReason, CustomObjectReport, CustomObjectSave, DwgReadOptions, DwgReader,
+    DwgWriter, MeshFaceBudget,
+};
 pub use io::dxf::{DxfOmission, DxfReader, DxfReaderConfiguration, DxfWriter};
 pub use io::read::{
     push_read_diagnostic, ReadDiagnostic, ReadOutcome, ReadStage, ReadStats, SourceFormat,

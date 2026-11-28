@@ -21,6 +21,7 @@ use crate::io::dwg::dwg_stream_readers::object_reader::common::*;
 use crate::io::dwg::dwg_stream_readers::object_reader::entities;
 use crate::io::dwg::dwg_stream_readers::object_reader::objects;
 use crate::io::dwg::dwg_stream_readers::object_reader::tables;
+use crate::io::dwg::liveness::{self, SymbolTableKind};
 
 /// Recognize ACAD's hidden per-viewport layer-override records.
 ///
@@ -240,6 +241,42 @@ fn order_pending_vertices(
     });
 }
 
+/// AWE (T295): put the ATTRIBs collected for one INSERT into drawing order.
+///
+/// R2004+ INSERTs list their ATTRIBs as owned handles; R13–R2000 link them with
+/// each record's next-entity handle. Records arrive in handle order, so an
+/// ATTRIB added later (ATTSYNC, BATTMAN reorder) would otherwise move to the
+/// end. ATTRIBs the list does not name keep their handle order after the named
+/// ones (a duplicate keeps its first place); a chain that does not cover every
+/// ATTRIB leaves the handle order unchanged. No ATTRIB is dropped.
+fn order_pending_attributes(
+    attribs: &mut [AttributeEntity],
+    owned: Option<&[u64]>,
+    next_handles: &HashMap<Handle, Handle>,
+) {
+    let ranks = if let Some(order) = owned.filter(|order| !order.is_empty()) {
+        let mut ranks = HashMap::with_capacity(order.len());
+        for (index, handle) in order.iter().enumerate() {
+            ranks.entry(*handle).or_insert(index);
+        }
+        ranks
+    } else if let Some(ranks) = vertex_chain_ranks(
+        attribs.iter().map(|attrib| attrib.common.handle.value()),
+        next_handles,
+    ) {
+        ranks
+    } else {
+        return;
+    };
+    // Stable: unnamed ATTRIBs stay in handle order behind the named ones.
+    attribs.sort_by_key(|attrib| {
+        ranks
+            .get(&attrib.common.handle.value())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+}
+
 /// Drawing-order ranks from the prev/next chain, when that chain visits
 /// every child exactly once.
 fn vertex_chain_ranks(
@@ -289,8 +326,13 @@ struct PendingPolylines {
     vertices: HashMap<u64, Vec<PendingVertex>>,
     /// SEQEND handle keyed by owner (parent polyline) handle.
     seqends: HashMap<u64, crate::types::Handle>,
+    /// AWE (T273/R11): common entity data of each SEQEND, keyed like `seqends`.
+    seqend_commons: HashMap<u64, EntityCommon>,
     /// Owned vertex handles, in list order, keyed by owner (parent polyline) handle.
     vertex_order: HashMap<u64, Vec<u64>>,
+    /// AWE (T295): owned ATTRIB handles (R2004+), in list order, keyed by the
+    /// INSERT/MINSERT handle.
+    attribute_order: HashMap<u64, Vec<u64>>,
     /// Polyline entities awaiting vertex assembly, keyed by their handle.
     polylines: Vec<(u64, EntityType)>,
 }
@@ -793,6 +835,7 @@ impl DwgDocumentBuilder {
             .set_handle(document.header.vpent_hdr_control_handle);
         document.vx_table.clear();
         document.vx_control_entries.clear();
+        document.unlisted_records.clear();
         let mut handles = self.obj_reader.handles();
         // Decode records in handle order. Polyline children are put back into
         // drawing order afterwards: the owned-handle list on R2004+, or the
@@ -837,6 +880,10 @@ impl DwgDocumentBuilder {
         // cross-references (e.g. layer → linetype name) can be resolved
         // using the fully-populated handle→name maps.
         let mut block_control_entries = Vec::new();
+        // AWE (T276): entry lists of every table control, to tell live
+        // records from ones the source holds without listing (E3).
+        let mut control_lists = liveness::ControlLists::default();
+        let mut pass1_failures: Vec<RecordFailure> = Vec::new();
         enum ParsedEntry {
             Layer(u64, tables::LayerData),
             Block(u64, tables::BlockHeaderData),
@@ -938,24 +985,18 @@ impl DwgDocumentBuilder {
                 let (_, mut reader) = match self.obj_reader.read_record_at(offset) {
                     Ok(record) => record,
                     Err(error) => {
-                        skipped_pass1 += 1;
-                        let message = format!(
-                            "Could not read table record at handle {:#X}: {}",
-                            handle, error
-                        );
-                        self.notifications
-                            .notify(NotificationType::Error, message.clone());
-                        let mut diagnostic = ReadDiagnostic::new(
-                            "record-read-failed",
-                            ReadStage::RecordStream,
-                            message,
-                        );
-                        diagnostic.source_offset = Some(offset as u64);
-                        diagnostic.source_offset_basis = Some("object-section-byte".to_string());
-                        diagnostic.section = Some("AcDb:AcDbObjects".to_string());
-                        diagnostic.record_handle = Some(handle);
-                        diagnostic.record_type = Some(type_code.to_string());
-                        push_read_diagnostic(&mut diagnostics, diagnostic);
+                        // AWE (T276): classified after the pass (E8).
+                        pass1_failures.push(RecordFailure {
+                            code: "record-read-failed",
+                            handle,
+                            offset,
+                            type_code,
+                            recoverable: false,
+                            message: format!(
+                                "Could not read table record at handle {:#X}: {}",
+                                handle, error
+                            ),
+                        });
                         continue;
                     }
                 };
@@ -991,30 +1032,23 @@ impl DwgDocumentBuilder {
                     match result {
                         Ok(v) if reader.check_error().is_ok() => v,
                         _ => {
-                            skipped_pass1 += 1;
                             let reason = reader
                                 .check_error()
                                 .err()
                                 .map(|error| error.to_string())
                                 .or(panic_message)
                                 .unwrap_or_else(|| "record decoder failed".to_string());
-                            let message = format!(
-                                "Invalid table common data at handle {handle:#X}: {reason}"
-                            );
-                            self.notifications
-                                .notify(NotificationType::Error, message.clone());
-                            let mut diagnostic = ReadDiagnostic::new(
-                                "record-decode-failed",
-                                ReadStage::RecordStream,
-                                message,
-                            );
-                            diagnostic.source_offset = Some(offset as u64);
-                            diagnostic.source_offset_basis =
-                                Some("object-section-byte".to_string());
-                            diagnostic.section = Some("AcDb:AcDbObjects".to_string());
-                            diagnostic.record_handle = Some(handle);
-                            diagnostic.record_type = Some(type_code.to_string());
-                            push_read_diagnostic(&mut diagnostics, diagnostic);
+                            // AWE (T276): classified after the pass (E8).
+                            pass1_failures.push(RecordFailure {
+                                code: "record-decode-failed",
+                                handle,
+                                offset,
+                                type_code,
+                                recoverable: false,
+                                message: format!(
+                                    "Invalid table common data at handle {handle:#X}: {reason}"
+                                ),
+                            });
                             continue;
                         }
                     };
@@ -1068,6 +1102,17 @@ impl DwgDocumentBuilder {
                         document.header.vpent_hdr_control_handle = control_handle;
                     }
                     _ => {}
+                }
+                // AWE (T276): a control that fails to decode decides nothing.
+                if let Some((kind, entries)) =
+                    liveness::read_control_entries(&self.obj_reader, offset, type_code)
+                {
+                    control_lists.insert(kind, entries);
+                }
+                // AWE (T304): keep the source DIMSTYLE_CONTROL 71/340 list (R15).
+                if type_code == OBJ_DIMSTYLE_CONTROL {
+                    document.dimstyle_control_lists =
+                        Self::read_dimstyle_control_lists(&self.obj_reader, offset);
                 }
                 // Save EED for DWG round-trip write-back
                 if !eed_raw_pass1.is_empty() {
@@ -1231,7 +1276,6 @@ impl DwgDocumentBuilder {
                     }
                     Ok(None) if reader.check_error().is_ok() => {}
                     other => {
-                        skipped_pass1 += 1;
                         let reason = reader
                             .check_error()
                             .err()
@@ -1243,26 +1287,122 @@ impl DwgDocumentBuilder {
                                 _ => None,
                             })
                             .unwrap_or_else(|| "record decoder failed".to_string());
-                        let message = format!(
-                            "Skipped corrupt table record at handle {handle:#X}, type_code={type_code}: {reason}"
-                        );
-                        self.notifications
-                            .notify(NotificationType::Error, message.clone());
-                        let mut diagnostic = ReadDiagnostic::new(
-                            "record-decode-failed",
-                            ReadStage::RecordStream,
-                            message,
-                        );
-                        diagnostic.source_offset = Some(offset as u64);
-                        diagnostic.source_offset_basis = Some("object-section-byte".to_string());
-                        diagnostic.section = Some("AcDb:AcDbObjects".to_string());
-                        diagnostic.record_handle = Some(handle);
-                        diagnostic.record_type = Some(type_code.to_string());
-                        push_read_diagnostic(&mut diagnostics, diagnostic);
+                        // AWE (T276): classified after the pass (E8).
+                        pass1_failures.push(RecordFailure {
+                            code: "record-decode-failed",
+                            handle,
+                            offset,
+                            type_code,
+                            recoverable: false,
+                            message: format!(
+                                "Skipped corrupt table record at handle {handle:#X}, type_code={type_code}: {reason}"
+                            ),
+                        });
                     }
                 }
             }
         }
+
+        // ── AWE (T276): classify the table records that failed (E8) ───
+        //
+        // AutoCAD opens a drawing normally when only records it never uses
+        // are damaged: a viewport-entity header left in an R2004+ file (that
+        // table is R13-R2000 only, and the writer drops it from R2004 on), or
+        // a record its table control does not list. Those become warnings;
+        // the unlisted ones keep their source bytes for a same-version save.
+        // Any other failure still counts as a skipped record (strict reads
+        // fail and the caller falls back to recover).
+        for failure in pass1_failures {
+            let legacy_vx = self.obj_reader.version().r2004_plus()
+                && matches!(failure.type_code, OBJ_VPENT_HDR | OBJ_VPENT_HDR_CONTROL);
+            let unlisted = SymbolTableKind::of_record(failure.type_code)
+                .is_some_and(|kind| control_lists.lists(kind, failure.handle) == Some(false));
+            let (code, message) = if legacy_vx {
+                (
+                    "legacy-vx-record-ignored",
+                    format!(
+                        "Ignored damaged R13-R2000 viewport entity record in an R2004+ file: {}",
+                        failure.message
+                    ),
+                )
+            } else if unlisted {
+                if let Some(raw) =
+                    liveness::raw_source_record(&self.obj_reader, failure.offset, failure.type_code)
+                {
+                    document.raw_records.insert(
+                        failure.handle,
+                        (failure.type_code, std::sync::Arc::new(raw)),
+                    );
+                    document
+                        .unlisted_records
+                        .insert(Handle::from(failure.handle));
+                }
+                (
+                    "unlisted-record-unreadable",
+                    format!(
+                        "Kept damaged table record its control does not list as raw data: {}",
+                        failure.message
+                    ),
+                )
+            } else {
+                skipped_pass1 += 1;
+                (failure.code, failure.message)
+            };
+            let mild = legacy_vx || unlisted;
+            self.notifications.notify(
+                if mild {
+                    NotificationType::Warning
+                } else {
+                    NotificationType::Error
+                },
+                message.clone(),
+            );
+            let mut diagnostic = ReadDiagnostic::new(code, ReadStage::RecordStream, message);
+            diagnostic.source_offset = Some(failure.offset as u64);
+            diagnostic.source_offset_basis = Some("object-section-byte".to_string());
+            diagnostic.section = Some("AcDb:AcDbObjects".to_string());
+            diagnostic.record_handle = Some(failure.handle);
+            diagnostic.record_type = Some(failure.type_code.to_string());
+            push_read_diagnostic(&mut diagnostics, diagnostic);
+        }
+
+        // ── AWE (T276): table records their control does not list ─────
+        //
+        // AutoCAD only treats a symbol-table record as live when its table
+        // control lists it. Records outside the list stay in the document
+        // (so a save keeps them) but are never written into a control.
+        let symbol_of = |entry: &ParsedEntry| -> Option<(SymbolTableKind, u64, String)> {
+            let (kind, handle, name) = match entry {
+                ParsedEntry::Layer(h, d) => (SymbolTableKind::Layer, *h, &d.name),
+                ParsedEntry::Block(h, d) => (SymbolTableKind::Block, *h, &d.name),
+                ParsedEntry::Style(h, d) => (SymbolTableKind::Style, *h, &d.name),
+                ParsedEntry::Ltype(h, d) => (SymbolTableKind::Ltype, *h, &d.name),
+                ParsedEntry::DimStyle(h, d) => (SymbolTableKind::DimStyle, *h, &d.name),
+                ParsedEntry::View(h, d) => (SymbolTableKind::View, *h, &d.name),
+                ParsedEntry::Ucs(h, d) => (SymbolTableKind::Ucs, *h, &d.name),
+                ParsedEntry::VPort(h, d) => (SymbolTableKind::VPort, *h, &d.name),
+                ParsedEntry::AppId(h, d) => (SymbolTableKind::AppId, *h, &d.name),
+                ParsedEntry::Vx(..)
+                | ParsedEntry::BlockControl(..)
+                | ParsedEntry::VxControl(..) => return None,
+            };
+            Some((kind, handle, name.clone()))
+        };
+        let unlisted_tables: HashSet<u64> = {
+            let symbols: Vec<(SymbolTableKind, u64, String)> = parsed_entries
+                .iter()
+                .filter_map(|entry| symbol_of(entry))
+                .collect();
+            let refs: Vec<liveness::TableRecordRef<'_>> = symbols
+                .iter()
+                .map(|(kind, handle, name)| liveness::TableRecordRef {
+                    kind: *kind,
+                    handle: *handle,
+                    name: name.as_str(),
+                })
+                .collect();
+            liveness::unlisted_table_records(&refs, &control_lists)
+        };
 
         // ── Deduplicate block names ────────────────────────────────────
         //
@@ -1394,7 +1534,9 @@ impl DwgDocumentBuilder {
                 .iter()
                 .map(|(_, h, _)| (*h, maps.blocks[h].clone()))
                 .collect();
-            for (pos, new_name) in dedupe_block_names(&names, active_model, active_paper) {
+            for (pos, new_name) in
+                dedupe_block_names_preferring(&names, active_model, active_paper, &unlisted_tables)
+            {
                 let (idx, h, _) = block_info[pos];
                 if let ParsedEntry::Block(_, ref mut data) = parsed_entries[idx] {
                     data.name = new_name.clone();
@@ -1440,7 +1582,18 @@ impl DwgDocumentBuilder {
         {
             let _ = document.layers.remove("0");
         }
+        // AWE (T276): import listed records first (stable, so table order is
+        // unchanged); an unlisted record is then added beside a live one of
+        // the same name instead of replacing it.
+        parsed_entries.sort_by_key(|entry| {
+            symbol_of(entry).is_some_and(|(_, handle, _)| unlisted_tables.contains(&handle))
+        });
         for entry in &parsed_entries {
+            let parked = symbol_of(entry)
+                .filter(|(_, handle, _)| unlisted_tables.contains(handle))
+                .and_then(|(kind, _, name)| {
+                    liveness::park_live_in(document, kind, &name).map(|original| (kind, original))
+                });
             match entry {
                 ParsedEntry::Layer(h, data) => {
                     let mut layer = crate::tables::Layer::new(&data.name);
@@ -1716,20 +1869,29 @@ impl DwgDocumentBuilder {
                     ds.dimjust = data.dimjust;
                     ds.dimaltz = data.dimaltz;
                     ds.dimalttz = data.dimalttz;
-                    // R2007+ fields
-                    ds.dimfxl = data.dimfxl;
-                    ds.dimjogang = data.dimjogang;
-                    ds.dimtfill = data.dimtfill;
-                    ds.dimtfillclr = data.dimtfillclr.approximate_index();
-                    ds.dimtfillclr_true_color =
-                        data.dimtfillclr.is_true_color().then_some(data.dimtfillclr);
-                    ds.dimarcsym = data.dimarcsym;
-                    ds.dimfxlon = data.dimfxlon;
-                    ds.dimtxtdirection = data.dimtxtdirection;
-                    ds.dimaltmzf = data.dimaltmzf;
-                    ds.dimaltmzs = data.dimaltmzs.clone();
-                    ds.dimmzf = data.dimmzf;
-                    ds.dimmzs = data.dimmzs.clone();
+                    // R2007+ fields. AWE (T274/R5): a pre-R2007 record has
+                    // none of them, and the parsed data holds 0 for each.
+                    // Copying those zeros made DIMJOGANG 0 (written as the
+                    // 5° clamp floor) and DIMFXL 0 on a save as 2007+; keep
+                    // the DimStyle defaults instead, then lift the values
+                    // the file carries in its `ACAD_DSTYLE_*` roundtrip EED.
+                    if self.obj_reader.version().r2007_plus() {
+                        ds.dimfxl = data.dimfxl;
+                        ds.dimjogang = data.dimjogang;
+                        ds.dimtfill = data.dimtfill;
+                        ds.dimtfillclr = data.dimtfillclr.approximate_index();
+                        ds.dimtfillclr_true_color =
+                            data.dimtfillclr.is_true_color().then_some(data.dimtfillclr);
+                        ds.dimarcsym = data.dimarcsym;
+                        ds.dimfxlon = data.dimfxlon;
+                    }
+                    if self.obj_reader.version().r2010_plus() {
+                        ds.dimtxtdirection = data.dimtxtdirection;
+                        ds.dimaltmzf = data.dimaltmzf;
+                        ds.dimaltmzs = data.dimaltmzs.clone();
+                        ds.dimmzf = data.dimmzf;
+                        ds.dimmzs = data.dimmzs.clone();
+                    }
                     ds.dimblk_name = data.dimblk_name.clone();
                     ds.dimblk1_name = data.dimblk1_name.clone();
                     ds.dimblk2_name = data.dimblk2_name.clone();
@@ -1921,7 +2083,13 @@ impl DwgDocumentBuilder {
                 // never stored as a parsed table entry.
                 ParsedEntry::BlockControl(..) | ParsedEntry::VxControl(..) => {}
             }
+            if let Some((kind, original)) = parked {
+                liveness::restore_parked_in(document, kind, &original);
+            }
         }
+        document
+            .unlisted_records
+            .extend(unlisted_tables.iter().map(|&handle| Handle::from(handle)));
 
         // Build a reverse map: entity_handle → block_record_handle
         // from the canonical entity_handles (R2004+). R13-R2000 chains
@@ -2067,11 +2235,14 @@ impl DwgDocumentBuilder {
                     // bytes: the writer copies them verbatim while the modeled
                     // object still equals its read-time snapshot, since the
                     // models do not cover every bit strict readers expect.
+                    // AWE (T292): DGN line-style records too; re-encoding an
+                    // LSDEFINITION from its model makes AutoCAD refuse the file.
                     if capture_raw
                         || class_names.dxf.get(&raw_type_code).is_some_and(|name| {
                             matches!(name.as_str(), "ACSH_EXTRUSION_CLASS" | "DIMASSOC")
                                 || crate::objects::is_associative_object_name(name)
                                 || crate::objects::is_dynamic_block_object_name(name)
+                                || crate::objects::is_dgn_line_style_object_name(name)
                         })
                     {
                         chunk.raw_records.push((
@@ -2118,12 +2289,14 @@ impl DwgDocumentBuilder {
                             raw_type_code,
                             type_code,
                         );
-                        // Strict mode keeps only the known auxiliary set, and
-                        // that failure is still reported. Failsafe keeps every
-                        // non-entity whose framing and common data survived,
-                        // so one bad payload does not drop the record or abort
-                        // the process.
-                        let recovered = (non_entity && (self.failsafe || auxiliary))
+                        // Every non-entity custom object whose framing and
+                        // common data survived is kept as raw data, so one bad
+                        // payload does not drop the record or abort the read.
+                        // AWE (T276, E8): strict reads keep them too, with a
+                        // warning, as AutoCAD keeps an object it cannot
+                        // interpret as a proxy; strict mode used to keep only
+                        // the known auxiliary set and fail on the rest.
+                        let recovered = non_entity
                             .then(|| {
                                 self.recover_auxiliary_object(
                                     handle,
@@ -2134,7 +2307,7 @@ impl DwgDocumentBuilder {
                                 )
                             })
                             .flatten();
-                        let recoverable = recovered.is_some() && (self.failsafe || auxiliary);
+                        let recoverable = recovered.is_some();
                         // Never commit fabricated entities or expose them to visitors.
                         chunk.output.entities.truncate(entity_start);
                         chunk.output.section_view_style = section_style;
@@ -2153,6 +2326,11 @@ impl DwgDocumentBuilder {
                             });
                         }
                         chunk.pending.seqends.retain(|_, h| h.value() != handle);
+                        chunk.pending.attribute_order.remove(&handle);
+                        chunk
+                            .pending
+                            .seqend_commons
+                            .retain(|_, c| c.handle.value() != handle);
                         for attributes in chunk.pending_attributes.values_mut() {
                             attributes
                                 .retain(|attribute| attribute.common.handle.value() != handle);
@@ -2187,8 +2365,10 @@ impl DwgDocumentBuilder {
                             chunk.output.objects.insert(object_handle, object);
                         }
                         chunk.failures.push(RecordFailure {
-                            code: if recoverable {
+                            code: if recoverable && auxiliary {
                                 "auxiliary-object-preserved"
+                            } else if recoverable {
+                                "custom-object-preserved"
                             } else {
                                 "record-decode-failed"
                             },
@@ -2305,8 +2485,14 @@ impl DwgDocumentBuilder {
                 }
                 pending.seqends.extend(chunk.pending.seqends.drain());
                 pending
+                    .seqend_commons
+                    .extend(chunk.pending.seqend_commons.drain());
+                pending
                     .vertex_order
                     .extend(chunk.pending.vertex_order.drain());
+                pending
+                    .attribute_order
+                    .extend(chunk.pending.attribute_order.drain());
                 pending.polylines.append(&mut chunk.pending.polylines);
                 for (owner, mut attributes) in chunk.pending_attributes.drain() {
                     pending_attributes
@@ -2318,8 +2504,15 @@ impl DwgDocumentBuilder {
                     if !failure.recoverable {
                         skipped_pass2 += 1;
                     }
-                    self.notifications
-                        .notify(NotificationType::Error, failure.message.clone());
+                    // AWE (T276): a payload kept as raw data is a warning.
+                    self.notifications.notify(
+                        if failure.recoverable {
+                            NotificationType::Warning
+                        } else {
+                            NotificationType::Error
+                        },
+                        failure.message.clone(),
+                    );
                     let mut diagnostic =
                         ReadDiagnostic::new(failure.code, ReadStage::RecordStream, failure.message);
                     diagnostic.source_offset = Some(failure.offset as u64);
@@ -2381,6 +2574,8 @@ impl DwgDocumentBuilder {
                                         bulge: d.bulge,
                                         curve_tangent: d.tangent_dir,
                                         id: d.vertex_id,
+                                        // AWE (T273/R4): keep the VERTEX handle.
+                                        handle: d.handle,
                                     })
                                 } else {
                                     None
@@ -2460,6 +2655,17 @@ impl DwgDocumentBuilder {
                     _ => {}
                 }
             }
+            // AWE (T273/R4, R11): the SEQEND keeps its handle and common data.
+            if let Some(common) = pending.seqend_commons.remove(&poly_handle) {
+                let seqend = Some(Box::new(crate::entities::Seqend { common }));
+                match &mut entity {
+                    EntityType::Polyline2D(e) => e.seqend = seqend,
+                    EntityType::Polyline3D(e) => e.seqend = seqend,
+                    EntityType::PolygonMesh(e) => e.seqend = seqend,
+                    EntityType::PolyfaceMesh(e) => e.seqend = seqend,
+                    _ => {}
+                }
+            }
             decoded_pass2 = decoded_pass2.saturating_add(1);
             if let Some(visit) = visit.as_deref_mut() {
                 accept_loaded_entity(document, visit, entity);
@@ -2469,16 +2675,32 @@ impl DwgDocumentBuilder {
         }
 
         // ── Post-pass: Attach pending attribute entities to parent INSERTs ──
-        if !pending_attributes.is_empty() {
+        // AWE (T72/S1): also when there is no ATTRIB at all, so the SEQEND of
+        // an INSERT without attributes is still attached to it.
+        if !pending_attributes.is_empty() || !pending.seqends.is_empty() {
             for entity in &mut document.entities {
                 let entity = std::sync::Arc::make_mut(entity);
                 if let EntityType::Insert(ref mut ins) = entity {
                     let insert_handle = ins.common.handle.value();
-                    if let Some(attribs) = pending_attributes.remove(&insert_handle) {
+                    if let Some(mut attribs) = pending_attributes.remove(&insert_handle) {
+                        // AWE (T295): drawing order, not handle order.
+                        order_pending_attributes(
+                            &mut attribs,
+                            pending
+                                .attribute_order
+                                .get(&insert_handle)
+                                .map(Vec::as_slice),
+                            &entity_next_handles,
+                        );
                         ins.attributes = attribs;
                     }
                     if let Some(seqend) = pending.seqends.get(&insert_handle).copied() {
                         ins.seqend_handle = Some(seqend);
+                    }
+                    // AWE (T273/R11): SEQEND common data (lineweight, linetype
+                    // scale, color…).
+                    if let Some(common) = pending.seqend_commons.remove(&insert_handle) {
+                        ins.seqend = Some(Box::new(crate::entities::Seqend { common }));
                     }
                 }
             }
@@ -2672,19 +2894,36 @@ impl DwgDocumentBuilder {
         }
         self.report_progress(925);
         let ownership_started = web_time::Instant::now();
+        // AWE (T276): block records whose source entity list is complete.
+        // An entity such a record does not list is not part of that block for
+        // AutoCAD (E3), even when its owner handle names the record.
+        let mut complete_entity_lists: foldhash::HashSet<Handle> = foldhash::HashSet::default();
         if !self.obj_reader.version().r2004_plus() {
             for entry in &parsed_entries {
                 if let ParsedEntry::Block(handle, data) = entry {
                     let owner = Handle::from(*handle);
+                    let last = data.last_entity_handle.unwrap_or(0);
                     let chain = Self::block_entity_chain(
                         data.first_entity_handle.unwrap_or(0),
-                        data.last_entity_handle.unwrap_or(0),
+                        last,
                         &entity_next_handles,
                     );
                     for entity in &chain {
                         binary_entity_owner.insert(*entity, owner);
                     }
+                    if liveness::chain_is_complete(&chain, last) {
+                        complete_entity_lists.insert(owner);
+                    }
                     document.block_entity_handles.insert(owner, chain);
+                }
+            }
+        } else {
+            for entry in &parsed_entries {
+                if let ParsedEntry::Block(handle, data) = entry {
+                    // An xref record stores no owned list.
+                    if !data.is_xref && !data.is_xref_overlay && data.owned_object_count.is_some() {
+                        complete_entity_lists.insert(Handle::from(*handle));
+                    }
                 }
             }
         }
@@ -2698,11 +2937,27 @@ impl DwgDocumentBuilder {
                 .map(|(handle, offset, _, _)| (Handle::from(*handle), *offset))
                 .collect::<foldhash::HashMap<_, _>>()
         });
-        Self::rebuild_block_membership(
+        Self::rebuild_block_membership_with_lists(
             document,
             Some(&binary_entity_owner),
             source_record_order.as_ref(),
+            Some(&complete_entity_lists),
         );
+        let unlisted_entities = document
+            .unlisted_records
+            .iter()
+            .filter(|handle| document.entity_index.contains_key(handle))
+            .count();
+        if unlisted_entities > 0 || !unlisted_tables.is_empty() {
+            self.notifications.notify(
+                NotificationType::Warning,
+                format!(
+                    "{unlisted_entities} entities and {} table records are not listed by their \
+                     block record or table control; they are kept as unlisted records",
+                    unlisted_tables.len()
+                ),
+            );
+        }
         if perf {
             eprintln!(
                 "[perf] dwg-build ownership={:.1}ms entities={} blocks={}",
@@ -2770,6 +3025,29 @@ impl DwgDocumentBuilder {
             occupied.insert(handle);
             handle
         }
+        // AWE (T304): a block record whose ENDBLK handle names an entity that
+        // no block lists, but that this record owns (c009: *Model_Space ends on
+        // an INSERT). AutoCAD reaches that entity only through the ENDBLK slot
+        // and shows it there; rehoming the marker left the entity unreachable,
+        // so AutoCAD dropped it after the save (E4). Keep the handle: the
+        // writer writes the entity itself in place of an ENDBLK.
+        let unlisted_end_markers: std::collections::HashSet<Handle> = document
+            .block_records
+            .iter()
+            .filter(|record| {
+                let end = record.block_end_handle;
+                !end.is_null()
+                    && document.is_unlisted_record(end)
+                    && document.get_entity(end).is_some_and(|entity| {
+                        !matches!(
+                            entity,
+                            crate::entities::EntityType::Block(_)
+                                | crate::entities::EntityType::BlockEnd(_)
+                        ) && entity.common().owner_handle == record.handle
+                    })
+            })
+            .map(|record| record.block_end_handle)
+            .collect();
         let mut next_handle = document.header.handle_seed.max(1);
         for record in document.block_records.iter_mut() {
             if record.block_entity_handle.is_null()
@@ -2779,7 +3057,11 @@ impl DwgDocumentBuilder {
             } else {
                 occupied.insert(record.block_entity_handle);
             }
-            if record.block_end_handle.is_null() || occupied.contains(&record.block_end_handle) {
+            // AWE (T304): keep an ENDBLK slot held by an unlisted entity.
+            if !unlisted_end_markers.contains(&record.block_end_handle)
+                && (record.block_end_handle.is_null()
+                    || occupied.contains(&record.block_end_handle))
+            {
                 record.block_end_handle = allocate_marker(&mut occupied, &mut next_handle);
             } else {
                 occupied.insert(record.block_end_handle);
@@ -3241,6 +3523,12 @@ impl DwgDocumentBuilder {
                 document.object_xdata = object_xdata;
             }
         }
+        // AWE (T274/R5, R6): a pre-R2007 drawing keeps its R2007+ DIMSTYLE
+        // properties and block units in roundtrip EED; lift them into the
+        // fields, as the reference program does when it opens the file.
+        if !self.obj_reader.version().r2007_plus() {
+            crate::io::dwg::roundtrip_eed::lift_pre_r2007(document);
+        }
         if perf {
             eprintln!(
                 "[perf] dwg-build eed={:.1}ms",
@@ -3406,6 +3694,15 @@ impl DwgDocumentBuilder {
             }
 
             let source_dimstyles: HashSet<u64> = maps.dim_styles.keys().copied().collect();
+            // AWE (T326/R15): the new document's Standard dimension style is
+            // a retained default. A source without one (its styles all named
+            // otherwise) gets none: AutoCAD opens and saves such a file with
+            // its own styles only, while the default was written as an extra
+            // DIMSTYLE and appended to the control's 71/340 list. Kept when
+            // the source has no style at all, when a source DIMSTYLE record
+            // did not decode (it may be the real Standard), or when the header
+            // or an entity whose style handle did not resolve still names it.
+            Self::drop_unsourced_standard_dimstyle(document, &record_catalog, &source_dimstyles);
             let dimstyle_collisions: Vec<Handle> = document
                 .dim_styles
                 .iter()
@@ -3466,6 +3763,22 @@ impl DwgDocumentBuilder {
                     if entry.handle == old {
                         entry.handle = new;
                     }
+                }
+            }
+
+            // AWE (T274/R14): the layer applications come from the new
+            // document's defaults. A file without them gets none: kept, they
+            // were written into every saved file, and moved off a colliding
+            // handle below they took a fresh handle (and bumped the seed) on
+            // every read, so a saved drawing never read back the same. The
+            // DWG writer and `awe-dwg` register one when a layer needs it.
+            let source_names: HashSet<String> = source_app_id_names.values().cloned().collect();
+            for name in [
+                "AcCmTransparency",
+                crate::tables::layer::LAYER_DESCRIPTION_APP,
+            ] {
+                if !source_names.contains(&crate::tables::normalize_name(name)) {
+                    let _ = document.app_ids.remove(name);
                 }
             }
 
@@ -3681,7 +3994,12 @@ impl DwgDocumentBuilder {
                 added_record = true;
             }
             if added_record {
-                Self::rebuild_block_membership(document, None, None);
+                Self::rebuild_block_membership_with_lists(
+                    document,
+                    Some(&binary_entity_owner),
+                    source_record_order.as_ref(),
+                    Some(&complete_entity_lists),
+                );
             }
         }
 
@@ -3767,6 +4085,92 @@ impl DwgDocumentBuilder {
         }
     }
 
+    /// AWE (T304): the DIMSTYLE_CONTROL at `offset` as `(hard-pointer list,
+    /// entries)`, decoded again on its own reader like
+    /// [`liveness::read_control_entries`]. `None` on any decode error; the
+    /// writer then lists every style.
+    ///
+    /// AWE (T326/R15): an R13/R14 control has no list, and AutoCAD saves such
+    /// a file as R2000+ with an empty one (TABLE 71 = 0). So the list read is
+    /// empty there, not `None`: the writer keeps it empty and lists only the
+    /// styles added since (c043–c046 listed every style).
+    fn read_dimstyle_control_lists(
+        obj_reader: &DwgObjectReader,
+        offset: usize,
+    ) -> Option<(Vec<Handle>, Vec<Handle>)> {
+        let version = obj_reader.version();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_, mut reader) = obj_reader.read_record_at(offset).ok()?;
+            obj_reader.read_common_non_entity_data(&mut reader, OBJ_DIMSTYLE_CONTROL);
+            if reader.check_error().is_err() {
+                return None;
+            }
+            let (control, listed) = tables::read_dimstyle_control(&mut reader, version);
+            reader.check_error().is_ok().then(|| {
+                (
+                    listed.into_iter().map(Handle::from).collect(),
+                    control
+                        .entry_handles
+                        .into_iter()
+                        .map(Handle::from)
+                        .collect(),
+                )
+            })
+        }));
+        result.ok().flatten()
+    }
+
+    /// AWE (T326/R15): remove the Standard dimension style the new document
+    /// seeded when the source DWG has dimension styles but none named
+    /// Standard. `record_catalog` holds `(handle, offset, raw type, type)` of
+    /// every source record, `source_dimstyles` the handles of the source
+    /// DIMSTYLE records that decoded. Returns whether the style was removed.
+    ///
+    /// The style stays when the source has no style at all, when a source
+    /// DIMSTYLE record did not decode (it may be the real Standard), when the
+    /// header's current style is not a source style, or when a dimension,
+    /// leader or tolerance still names Standard (its source handle did not
+    /// resolve, and the writers look the style up by name).
+    fn drop_unsourced_standard_dimstyle(
+        document: &mut CadDocument,
+        record_catalog: &[(u64, usize, i16, i16)],
+        source_dimstyles: &HashSet<u64>,
+    ) -> bool {
+        if source_dimstyles.is_empty() {
+            return false;
+        }
+        let all_decoded = record_catalog
+            .iter()
+            .filter(|&&(_, _, _, type_code)| type_code == OBJ_DIMSTYLE)
+            .all(|(handle, _, _, _)| source_dimstyles.contains(handle));
+        if !all_decoded {
+            return false;
+        }
+        let Some(standard) = document.dim_styles.get("Standard") else {
+            return false;
+        };
+        if source_dimstyles.contains(&standard.handle.value())
+            || !source_dimstyles.contains(&document.header.current_dimstyle_handle.value())
+        {
+            return false;
+        }
+        let standard_handle = standard.handle;
+        let names_standard = |name: &str| name.eq_ignore_ascii_case("Standard");
+        let still_named = document.entities().any(|entity| match entity {
+            EntityType::Dimension(dim) => names_standard(&dim.base().style_name),
+            EntityType::Leader(leader) => names_standard(&leader.dimension_style),
+            EntityType::Tolerance(tol) => match tol.dimension_style_handle {
+                Some(h) => h == standard_handle,
+                None => names_standard(&tol.dimension_style_name),
+            },
+            _ => false,
+        });
+        if still_named {
+            return false;
+        }
+        document.dim_styles.remove("Standard").is_some()
+    }
+
     fn block_entity_chain(
         first: u64,
         last: u64,
@@ -3796,6 +4200,31 @@ impl DwgDocumentBuilder {
         binary_entity_owner: Option<&foldhash::HashMap<Handle, Handle>>,
         source_record_order: Option<&foldhash::HashMap<Handle, usize>>,
     ) {
+        Self::rebuild_block_membership_with_lists(
+            document,
+            binary_entity_owner,
+            source_record_order,
+            None,
+        );
+    }
+
+    /// Rebuild every block record's entity list from the entity arena.
+    ///
+    /// AWE (T276): an entity a block record's source list names belongs to
+    /// that record. An entity no list names is *unlisted* (kept in the
+    /// document and in `unlisted_records`, in no record's list) when
+    /// - its owner is a record whose source list is complete
+    ///   (`complete_lists`): AutoCAD does not see it in that block (E3), or
+    /// - its owner is not a block record at all, e.g. an erased block: the
+    ///   save keeps it with its owner handle instead of dropping it (E4).
+    ///
+    /// Otherwise the owner handle decides, as before.
+    fn rebuild_block_membership_with_lists(
+        document: &mut CadDocument,
+        binary_entity_owner: Option<&foldhash::HashMap<Handle, Handle>>,
+        source_record_order: Option<&foldhash::HashMap<Handle, usize>>,
+        complete_lists: Option<&foldhash::HashSet<Handle>>,
+    ) {
         let valid_owners: foldhash::HashSet<Handle> = document
             .block_records
             .iter()
@@ -3804,7 +4233,8 @@ impl DwgDocumentBuilder {
         let model_space = document.header.model_space_block_handle;
         let paper_space = document.header.paper_space_block_handle;
         let paper_is_valid = valid_owners.contains(&paper_space);
-        let memberships: Vec<Option<(Handle, Handle)>> =
+        // Ok((owner, entity)) = member of `owner`; Err(entity) = unlisted.
+        let memberships: Vec<Option<std::result::Result<(Handle, Handle), Handle>>> =
             map_mut(&mut document.entities, |entity| {
                 if matches!(
                     entity.as_ref(),
@@ -3815,9 +4245,9 @@ impl DwgDocumentBuilder {
 
                 let common = entity.common();
                 let handle = common.handle;
-                let mut owner = binary_entity_owner
-                    .and_then(|owners| owners.get(&handle).copied())
-                    .unwrap_or(common.owner_handle);
+                let listed_owner =
+                    binary_entity_owner.and_then(|owners| owners.get(&handle).copied());
+                let mut owner = listed_owner.unwrap_or(common.owner_handle);
                 if owner.is_null() {
                     owner = if common.entity_mode == Some(1) && paper_is_valid {
                         paper_space
@@ -3825,20 +4255,41 @@ impl DwgDocumentBuilder {
                         model_space
                     };
                 }
-                // A non-null missing owner can be an erased anonymous dimension
-                // block. Keep its geometry orphaned rather than drawing it in model space.
                 if common.owner_handle != owner {
                     std::sync::Arc::make_mut(entity).common_mut().owner_handle = owner;
                 }
-                valid_owners.contains(&owner).then_some((owner, handle))
+                if listed_owner.is_none()
+                    && complete_lists.is_some_and(|lists| lists.contains(&owner))
+                {
+                    return Some(Err(handle));
+                }
+                // A non-null missing owner can be an erased anonymous dimension
+                // block. Keep its geometry unlisted rather than drawing it in
+                // model space or dropping it on save.
+                Some(if valid_owners.contains(&owner) {
+                    Ok((owner, handle))
+                } else {
+                    Err(handle)
+                })
             });
+        {
+            let index = &document.entity_index;
+            document
+                .unlisted_records
+                .retain(|handle| !index.contains_key(handle));
+        }
         let mut by_owner: foldhash::HashMap<Handle, Vec<Handle>> =
             foldhash::HashMap::with_capacity_and_hasher(
                 document.block_records.len(),
                 Default::default(),
             );
-        for (owner, handle) in memberships.into_iter().flatten() {
-            by_owner.entry(owner).or_default().push(handle);
+        for membership in memberships.into_iter().flatten() {
+            match membership {
+                Ok((owner, handle)) => by_owner.entry(owner).or_default().push(handle),
+                Err(handle) => {
+                    document.unlisted_records.insert(handle);
+                }
+            }
         }
 
         let (block_records, canonical_block_order) =
@@ -4133,6 +4584,12 @@ impl DwgDocumentBuilder {
                         })
                         .map(|_| Handle::from(reader.read_handle()))
                         .filter(|handle| !handle.is_null());
+                    // AWE (T295): owned ATTRIB handles follow the block and
+                    // view handles (R2004+); they give the ATTRIB order.
+                    let order = read_owned_vertex_handles(&mut reader, data.owned_count);
+                    if !order.is_empty() {
+                        pending.attribute_order.insert(handle, order);
+                    }
                     let block_name = maps.block_name(data.block_handle);
                     let mut e = Insert::new(block_name, data.insert_point);
                     e.common = entity_common;
@@ -4146,6 +4603,11 @@ impl DwgDocumentBuilder {
                 }
                 OBJ_MINSERT => {
                     let data = entities::read_minsert(&mut reader, self.obj_reader.version());
+                    // AWE (T295): as for INSERT.
+                    let order = read_owned_vertex_handles(&mut reader, data.insert.owned_count);
+                    if !order.is_empty() {
+                        pending.attribute_order.insert(handle, order);
+                    }
                     let block_name = maps.block_name(data.insert.block_handle);
                     let mut e = Insert::new(block_name, data.insert.insert_point);
                     e.common = entity_common;
@@ -5134,6 +5596,11 @@ impl DwgDocumentBuilder {
                     pending
                         .seqends
                         .insert(entity_data.owner_handle, entity_common.handle);
+                    // AWE (T273/R11): keep its layer, color, linetype,
+                    // lineweight… so the writer does not reset them.
+                    pending
+                        .seqend_commons
+                        .insert(entity_data.owner_handle, entity_common);
                 }
 
                 // ── Vertex child entities ──────────────────────────
@@ -5296,10 +5763,14 @@ impl DwgDocumentBuilder {
                     e.dwg_mode = data.mode;
                     e.is_paper_space = data.mode == 1;
                     e.lock_aspect = data.lock_aspect;
+                    // AWE (T290): keep the record's first BS and the OLE data bytes as
+                    // read, so an untouched frame is written back unchanged (R8).
+                    e.dwg_object_type = Some(data.object_type);
                     // DWG keeps no source application; the object's storage
                     // names it.
                     e.source_application =
-                        crate::entities::ole_user_type(&e.encoded_payload()).unwrap_or_default();
+                        crate::entities::ole_user_type(&data.data).unwrap_or_default();
+                    e.source_payload = Some(std::sync::Arc::new(data.data));
                     let _ = document.add_entity(EntityType::Ole2Frame(Box::new(e)));
                 }
 
@@ -5354,7 +5825,11 @@ impl DwgDocumentBuilder {
                     // 3BD) is the body's bounding-box centre — the natural
                     // reference point. Empty/degenerate bodies (no anchor) fall
                     // back to the geometry centre, then the SAT placement.
-                    e.point_of_reference = if data.point != crate::types::Vector3::ZERO {
+                    // A stored anchor at the origin is kept as is (AWE T277),
+                    // so a re-encoded record writes back the same point.
+                    e.point_of_reference = if data.wireframe_point_present
+                        || data.point != crate::types::Vector3::ZERO
+                    {
                         data.point
                     } else {
                         e.acis_data
@@ -5404,7 +5879,11 @@ impl DwgDocumentBuilder {
                     // 3BD) is the body's bounding-box centre — the natural
                     // reference point. Empty/degenerate bodies (no anchor) fall
                     // back to the geometry centre, then the SAT placement.
-                    e.point_of_reference = if data.point != crate::types::Vector3::ZERO {
+                    // A stored anchor at the origin is kept as is (AWE T277),
+                    // so a re-encoded record writes back the same point.
+                    e.point_of_reference = if data.wireframe_point_present
+                        || data.point != crate::types::Vector3::ZERO
+                    {
                         data.point
                     } else {
                         e.acis_data
@@ -5445,7 +5924,11 @@ impl DwgDocumentBuilder {
                     // 3BD) is the body's bounding-box centre — the natural
                     // reference point. Empty/degenerate bodies (no anchor) fall
                     // back to the geometry centre, then the SAT placement.
-                    e.point_of_reference = if data.point != crate::types::Vector3::ZERO {
+                    // A stored anchor at the origin is kept as is (AWE T277),
+                    // so a re-encoded record writes back the same point.
+                    e.point_of_reference = if data.wireframe_point_present
+                        || data.point != crate::types::Vector3::ZERO
+                    {
                         data.point
                     } else {
                         e.acis_data
@@ -6980,6 +7463,13 @@ impl DwgDocumentBuilder {
                                     &class_name_upper,
                                 )
                             else {
+                                // AWE (T318): a record that does not decode is
+                                // kept as its source bytes (the decode-failure
+                                // path above), not dropped: a symbol component
+                                // is what keeps its anonymous block in use.
+                                reader.invalidate(format!(
+                                    "{class_name_upper} at handle {handle:#X} does not decode as a DGN line-style record"
+                                ));
                                 return;
                             };
                             match &data {
@@ -8221,6 +8711,100 @@ mod tests {
     }
 
     #[test]
+    fn missing_owner_entity_is_kept_as_unlisted_record() {
+        let mut document = CadDocument::new();
+        let mut line = Line::new();
+        line.common.owner_handle = Handle::new(0xDEAD);
+        let handle = document.add_loaded_entity(EntityType::Line(line));
+
+        DwgDocumentBuilder::rebuild_block_membership(&mut document, None, None);
+
+        assert!(document.is_unlisted_record(handle));
+        assert!(document.get_entity(handle).is_some());
+        assert!(document
+            .block_records
+            .iter()
+            .all(|block| !block.entity_handles.contains(&handle)));
+    }
+
+    #[test]
+    fn entity_outside_a_complete_source_list_is_unlisted_not_a_member() {
+        let mut document = CadDocument::new();
+        let model = document.header.model_space_block_handle;
+        let mut listed = Line::new();
+        listed.common.owner_handle = model;
+        let listed = document.add_loaded_entity(EntityType::Line(listed));
+        let mut stray = Line::new();
+        stray.common.owner_handle = model;
+        let stray = document.add_loaded_entity(EntityType::Line(stray));
+        let mut owners = foldhash::HashMap::default();
+        owners.insert(listed, model);
+        document.block_entity_handles.insert(model, vec![listed]);
+        let mut complete = foldhash::HashSet::default();
+        complete.insert(model);
+
+        DwgDocumentBuilder::rebuild_block_membership_with_lists(
+            &mut document,
+            Some(&owners),
+            None,
+            Some(&complete),
+        );
+
+        let model_block = document
+            .block_records
+            .iter()
+            .find(|record| record.handle == model)
+            .unwrap();
+        assert_eq!(model_block.entity_handles, vec![listed]);
+        assert!(document.is_unlisted_record(stray));
+        assert!(!document.is_unlisted_record(listed));
+        assert_eq!(
+            document.get_entity(stray).unwrap().common().owner_handle,
+            model
+        );
+    }
+
+    #[test]
+    fn incomplete_source_list_still_trusts_the_owner_handle() {
+        let mut document = CadDocument::new();
+        let model = document.header.model_space_block_handle;
+        let mut line = Line::new();
+        line.common.owner_handle = model;
+        let handle = document.add_loaded_entity(EntityType::Line(line));
+        let owners = foldhash::HashMap::default();
+        let complete = foldhash::HashSet::default();
+
+        DwgDocumentBuilder::rebuild_block_membership_with_lists(
+            &mut document,
+            Some(&owners),
+            None,
+            Some(&complete),
+        );
+
+        assert!(!document.is_unlisted_record(handle));
+        assert!(document
+            .block_records
+            .iter()
+            .find(|record| record.handle == model)
+            .unwrap()
+            .entity_handles
+            .contains(&handle));
+    }
+
+    #[test]
+    fn dedupe_keeps_the_shared_name_on_the_listed_twin() {
+        let blocks = vec![(0x30u64, "DOOR".to_string()), (0x40u64, "DOOR".to_string())];
+        let unlisted: HashSet<u64> = [0x30u64].into_iter().collect();
+        let renames = dedupe_block_names_preferring(&blocks, Handle::NULL, Handle::NULL, &unlisted);
+        assert_eq!(renames, vec![(0, "DOOR0".to_string())]);
+        // Without liveness the first record keeps the name, as before.
+        assert_eq!(
+            dedupe_block_names(&blocks, Handle::NULL, Handle::NULL),
+            vec![(1, "DOOR0".to_string())]
+        );
+    }
+
+    #[test]
     fn auxiliary_class_filter_is_narrow() {
         let mut document = CadDocument::new();
         document.classes.clear();
@@ -8477,6 +9061,18 @@ fn dedupe_block_names(
     active_model: Handle,
     active_paper: Handle,
 ) -> Vec<(usize, String)> {
+    dedupe_block_names_preferring(blocks, active_model, active_paper, &HashSet::new())
+}
+
+/// AWE (T276): as [`dedupe_block_names`], but when no active model/paper
+/// space decides, the first record the BLOCK_CONTROL lists keeps the shared
+/// name, so an unlisted twin never takes the name INSERTs resolve to.
+fn dedupe_block_names_preferring(
+    blocks: &[(u64, String)],
+    active_model: Handle,
+    active_paper: Handle,
+    unlisted: &HashSet<u64>,
+) -> Vec<(usize, String)> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     let mut group_of: HashMap<String, usize> = HashMap::new();
     let mut taken: HashSet<String> = HashSet::new();
@@ -8506,6 +9102,12 @@ fn dedupe_block_names(
             .iter()
             .copied()
             .find(|&pos| !active_h.is_null() && Handle::from(blocks[pos].0) == active_h)
+            .or_else(|| {
+                members
+                    .iter()
+                    .copied()
+                    .find(|&pos| !unlisted.contains(&blocks[pos].0))
+            })
             .unwrap_or(members[0]);
 
         let mut suffix = 0usize;

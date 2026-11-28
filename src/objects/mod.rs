@@ -51,10 +51,10 @@ pub use data_objects::{
     LayerIndex, LayerIndexEntry, PartialViewingFilter, TableGeometry, TableGeometryCell,
 };
 pub use dgn_linestyle::{
-    DgnLineStyleData, DgnLineStyleObject, DgnLsComponent, DgnLsComponentData, DgnLsComponentType,
-    DgnLsCompoundComponent, DgnLsCompoundEntry, DgnLsDefinition, DgnLsInternalComponent,
-    DgnLsPhaseMode, DgnLsPointComponent, DgnLsStroke, DgnLsStrokePattern, DgnLsSymbolComponent,
-    DgnLsSymbolReference,
+    is_dgn_line_style_object_name, DgnLineStyleData, DgnLineStyleObject, DgnLsComponent,
+    DgnLsComponentData, DgnLsComponentType, DgnLsCompoundComponent, DgnLsCompoundEntry,
+    DgnLsDefinition, DgnLsInternalComponent, DgnLsPhaseMode, DgnLsPointComponent, DgnLsStroke,
+    DgnLsStrokePattern, DgnLsSymbolComponent, DgnLsSymbolReference,
 };
 pub use dictionary_variable::DictionaryVariable;
 pub use dynamic_block::{

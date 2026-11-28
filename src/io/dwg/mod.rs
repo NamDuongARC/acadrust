@@ -59,6 +59,8 @@ mod unwind_tests {
 }
 
 pub mod annotative_eed;
+// AWE (T293): R2013+ associative networks saved to an older DWG version.
+pub(crate) mod assoc_downgrade;
 pub mod checksum;
 pub mod compression;
 pub mod compressor_ac21;
@@ -77,11 +79,14 @@ pub mod eed_codec;
 pub(crate) mod embedded_entity;
 pub mod file_headers;
 pub(crate) mod legacy_viewport;
+pub(crate) mod liveness;
 mod mesh_budget;
 mod parallel;
 pub mod preview;
 pub mod r12;
+pub mod raw_proxy;
 pub mod reed_solomon;
+pub(crate) mod roundtrip_eed;
 pub(crate) mod size_limits;
 pub(crate) mod typeface_eed;
 
@@ -91,6 +96,7 @@ pub use dwg_reference_type::DwgReferenceType;
 pub use dwg_version::DwgVersion;
 pub use dwg_writer::DwgWriter;
 pub use mesh_budget::MeshFaceBudget;
+pub use raw_proxy::{CustomObjectDropReason, CustomObjectReport, CustomObjectSave};
 
 pub(crate) fn sab_fingerprint<'a>(
     entries: impl IntoIterator<Item = (crate::Handle, &'a [u8])>,

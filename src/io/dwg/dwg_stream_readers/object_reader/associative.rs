@@ -167,8 +167,9 @@ fn read_dependency(reader: &mut DwgMergedReader) -> AssocDependency {
 /// Decode the persistent-subentity tail of `ASSOCGEOMDEPENDENCY` without
 /// allowing an omitted optional field to invalidate the complete object.
 ///
-/// AC1024 records use a class name in the text stream and only the compound
-/// flag in the main stream.  AC1027+ records normally use the compact class
+/// AC1024 records use a class name in the text stream, then the class fields
+/// and the compound flag in the main stream (AWE T319).  AC1027+ records
+/// normally use the compact class
 /// code layout.  Both forms occur in files produced by different writers,
 /// and damaged auxiliary records can end after any prefix, so each optional
 /// read is bounded before it is attempted.
@@ -213,12 +214,30 @@ fn read_persistent_subent(
         let class_name = reader.try_read_variable_text().unwrap_or_default();
         let class_code =
             AssocPersistentSubentId::code_for_class_name(&class_name).unwrap_or_default();
+        // AWE (T319): the class fields come before the compound flag here
+        // too, as in the compact layout. The reference application's R2007
+        // and R2010 records of an `AcDbAssocEdgePersSubentId` hold BL 0 and
+        // the two vertex ids after the name, then the flag (its 2010 and
+        // 2018 copies of the same record agree). Reading the flag right
+        // after the name took the first bit of the BL and dropped the ids;
+        // a save to another version then wrote the record without them and
+        // the reference application refused the drawing (corpus G0 c008).
+        let mut values = Vec::new();
+        if let Some(count) = AssocPersistentSubentId::field_count_for_class_name(&class_name) {
+            values.reserve(count);
+            for _ in 0..count {
+                let Some(value) = reader.try_read_bit_long() else {
+                    break;
+                };
+                values.push(value);
+            }
+        }
         let dependent_on_compound_object = reader.main_remaining_bits() >= 1 && reader.read_bit();
         AssocPersistentSubentId {
             class_name,
             dependent_on_compound_object,
             class_code,
-            values: Vec::new(),
+            values,
             leading_flag: false,
         }
     }

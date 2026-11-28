@@ -1287,9 +1287,13 @@ pub fn read_multileader_style(
     let is_annotative = reader.read_bit();
     let break_gap_size = reader.read_bit_double();
 
+    // AWE (T274/R6): before R2010 the style has no top/bottom attachment.
+    // The reference program opens such a style with both at 9 (center of
+    // text), the value a 2018 save of the same drawing carries; 0 changed the
+    // vertical attachment of every multileader on a save as 2010+.
     let mut text_attachment_direction = 0i16;
-    let mut text_top_attachment = 0i16;
-    let mut text_bottom_attachment = 0i16;
+    let mut text_top_attachment = 9i16;
+    let mut text_bottom_attachment = 9i16;
     if version.r2010_plus() {
         text_attachment_direction = reader.read_bit_short();
         text_top_attachment = reader.read_bit_short();

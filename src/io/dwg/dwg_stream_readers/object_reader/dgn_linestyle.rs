@@ -10,31 +10,58 @@ pub fn read_dgn_line_style_data(
     reader: &mut DwgMergedReader,
     dxf_name: &str,
 ) -> Option<DgnLineStyleData> {
-    let description = reader.read_variable_text();
-    let version = reader.read_bit_long();
-    let component_type = reader.read_bit_long();
-    let component_uid = read_uid(reader);
-
     if dxf_name.eq_ignore_ascii_case("LSDEFINITION") {
+        // AWE (T319): record layout as the reference CAD application writes
+        // it, observed on its own saves of the same records as AC1018, AC1024
+        // and AC1032: BL version, BL style number, BD, BL, BD and five flags,
+        // then the description right before the 16-byte UID that ends the
+        // data (inline before R2007, so reading it first put every later
+        // field off; R2007+ keeps it in the string stream).
+        let version = reader.read_bit_long();
+        let style_number = reader.read_bit_long();
+        let unit_definition = reader.read_bit_double();
+        let units_type = reader.read_bit_long();
+        let unit_scale = reader.read_bit_double();
+        let is_continuous = reader.read_bit();
+        let is_element = reader.read_bit();
+        let is_physical = reader.read_bit();
+        let is_scale_independent = reader.read_bit();
+        let is_snappable = reader.read_bit();
+        let description = reader.read_variable_text();
+        let component_uid = read_uid(reader);
         return Some(DgnLineStyleData::Definition {
             description,
             version,
-            style_number: component_type,
+            style_number,
             component_uid,
-            is_continuous: reader.read_bit(),
-            unit_definition: reader.read_bit_double(),
-            unit_scale: reader.read_bit_double(),
-            units_type: reader.read_bit_long(),
-            is_element: reader.read_bit(),
-            is_physical: reader.read_bit(),
-            is_scale_independent: reader.read_bit(),
-            is_snappable: reader.read_bit(),
+            is_continuous,
+            unit_definition,
+            unit_scale,
+            units_type,
+            is_element,
+            is_physical,
+            is_scale_independent,
+            is_snappable,
             root_component: Handle::from(reader.read_handle()),
             properties: Vec::new(),
         });
     }
 
+    // AWE (T318): a component record stores its version and component type
+    // before the description. From R2007 the description sits in the string
+    // stream, so the order did not show; R2000/R2004 files keep it inline,
+    // where reading it first shifted every field (no component of an AC1018
+    // drawing decoded, and the reader dropped them all).
+    let version = reader.read_bit_long();
+    let component_type = reader.read_bit_long();
+    let description = reader.read_variable_text();
+    let component_uid = read_uid(reader);
     let kind = DgnLsComponentType::from_code(component_type)?;
+    // The type stored in the record must be the one its class names; anything
+    // else means the record was not read as written.
+    if component_type_of_class(dxf_name) != Some(kind) {
+        return None;
+    }
     let scale = reader.read_bit_double();
     let property_flags = read_byte(reader);
     let component = match kind {
@@ -114,6 +141,18 @@ pub fn read_dgn_line_style_data(
     })
 }
 
+/// AWE (T318): the component type a `LS*COMPONENT` class stores.
+fn component_type_of_class(dxf_name: &str) -> Option<DgnLsComponentType> {
+    match dxf_name.to_ascii_uppercase().as_str() {
+        "LSSYMBOLCOMPONENT" => Some(DgnLsComponentType::Symbol),
+        "LSCOMPOUNDCOMPONENT" => Some(DgnLsComponentType::Compound),
+        "LSSTROKEPATTERNCOMPONENT" => Some(DgnLsComponentType::Stroke),
+        "LSPOINTCOMPONENT" => Some(DgnLsComponentType::Point),
+        "LSINTERNALCOMPONENT" => Some(DgnLsComponentType::Internal),
+        _ => None,
+    }
+}
+
 fn read_uid(reader: &mut DwgMergedReader) -> [u8; 16] {
     let bytes = reader.read_bytes(16);
     let mut uid = [0; 16];
@@ -133,10 +172,13 @@ fn read_stroke_pattern(reader: &mut DwgMergedReader) -> DgnLsStrokePattern {
     let has_iteration_limit = reader.read_bit();
     let is_single_segment = reader.read_bit();
     let iteration_limit = reader.read_bit_long();
+    // AWE (T319): the phase mode is a BL right after the iteration limit, not
+    // two bits after the phases. Mode 0 encodes as the bits `10`, which the
+    // old reading took for two flags (mode 2); a record with mode 1 did not
+    // decode at all and was kept as raw data.
+    let phase_mode = DgnLsPhaseMode::from_code((reader.read_bit_long() & 3) as u8);
     let auto_phase = reader.read_bit_double();
     let phase = reader.read_bit_double();
-    let phase_mode =
-        DgnLsPhaseMode::from_code(((reader.read_bit() as u8) << 1) | reader.read_bit() as u8);
     let count = safe_count(reader.read_bit_long(), reader);
     let mut strokes = Vec::with_capacity(count as usize);
     for _ in 0..count {
