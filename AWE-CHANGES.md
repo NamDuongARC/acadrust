@@ -411,3 +411,16 @@ AWE wrote; no CAD vendor code or documentation was used.
 | `src/io/dxf/writer/section_writer/associative.rs` | `ACDBASSOCARRAYMODIFYACTIONBODY`: the status after the `AcDbAssocArrayModifyActionBody` subclass marker is written as group 90 instead of group 70. | The reference application writes `90 status, 90 count, 90 × 3 per location`. With group 70 it read the body but dropped the object that followed it in the file: the associative array whose action came next opened as a plain block reference (seen on a DXF with ten arrays, one of them with a replaced item). |
 | `src/io/dxf/reader/section_reader/associative.rs` | The same record is read with the status in group 90; group 70 is still accepted when present (files written before this fix). | Reading the reference application's DXF took the status for the location count, so the replaced-item locations were lost. |
 
+## T501 changes (block-record lookup of ACAD_TABLE entities before a DWG save)
+
+Comments carry `AWE (T501)`. Performance; the one visible effect is that an
+untouched `ACAD_TABLE` read from DWG is now replayed from its source record on a
+same-version save instead of being re-encoded.
+Found by timing the save of drawings with 1000 to 4000 tables
+(`crates/awe-dwg/examples/table_bench.rs` in the AWE CAD repository).
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/dwg_writer.rs` | `prepare_database_references` no longer counts an empty `Table::block_name` as a mismatch with its block record when `block_record_handle` resolves to a complete record (a `*T` record without the anonymous flag is still repaired). | The DWG reader never fills `block_name`, so every table of a drawing read from DWG was "repaired" on every save: the document was copied, each block record cloned and replaced, and each table lost its verbatim source record and was re-encoded. 0.1 to 0.6 s per save at 2000 to 4000 tables, and tables were not replayed byte for byte on a same-version save. The table writer takes the block from the handle first, so the bytes of a re-encoded table do not change. |
+| `src/io/dwg/dwg_writer.rs` | `prepare_database_references` resolves the block record of each `ACAD_TABLE` through a handle map built once (on the first table) instead of scanning the block table per table. The first record with a given handle still wins, and the lookup by block name is unchanged. | With one `*T` block per table the scan was quadratic: about 0.1 to 0.35 s of a save at 2000 tables on a drawing read from a file. |
+

@@ -646,6 +646,10 @@ pub(crate) fn prepare_database_references(document: &mut std::borrow::Cow<'_, Ca
     let mut table_style_repairs = Vec::new();
     let mut mline_repairs = Vec::new();
     let mut underlay_reactors = Vec::new();
+    // AWE (T501): block records by handle, built on the first ACAD_TABLE. The
+    // lookup used to scan the whole block table for every table entity: with a
+    // block record per table that is quadratic in the number of tables.
+    let mut records_by_handle: Option<HashMap<Handle, &crate::tables::BlockRecord>> = None;
     for entity in document.entities() {
         match entity {
             EntityType::Hatch(hatch) => {
@@ -709,15 +713,34 @@ pub(crate) fn prepare_database_references(document: &mut std::borrow::Cow<'_, Ca
                     .block_record_handle
                     .filter(|handle| !handle.is_null())
                     .and_then(|handle| {
-                        document
-                            .block_records
-                            .iter()
-                            .find(|record| record.handle == handle)
+                        records_by_handle
+                            .get_or_insert_with(|| {
+                                let mut map = HashMap::new();
+                                for record in document.block_records.iter() {
+                                    // First record wins, as the linear scan did.
+                                    map.entry(record.handle).or_insert(record);
+                                }
+                                map
+                            })
+                            .get(&handle)
+                            .copied()
                     })
                     .or_else(|| document.block_records.get(&table.block_name));
                 if resolved.is_none_or(|record| {
+                    // AWE (T501): the DWG reader leaves `block_name` empty (the
+                    // record stores only the block handle, which is what the
+                    // writer uses). An empty name with a handle that resolves
+                    // is not a mismatch: treating it as one sent every table
+                    // of a drawing read from DWG through the repair below on
+                    // every save (whole-document copy, and each table lost its
+                    // verbatim source record and was re-encoded).
+                    let name_differs = if table.block_name.is_empty() {
+                        record.name.starts_with("*T") && !record.flags.anonymous
+                    } else {
+                        table.block_name != record.name
+                    };
                     table.block_record_handle != Some(record.handle)
-                        || table.block_name != record.name
+                        || name_differs
                         || record.handle.is_null()
                         || record.block_entity_handle.is_null()
                         || record.block_end_handle.is_null()
