@@ -6,24 +6,38 @@ use crate::types::{DxfVersion, Handle};
 
 use super::safe_count;
 
+/// AWE (T483): `r2013` is the R2013+ layout, where an arc or ellipse ends
+/// with one more real (0.0 in every file seen). Earlier versions do not store
+/// it; it is added here so the model has one layout for every version (the
+/// writer leaves it out again, see
+/// `AssocEdgeActionParam::r2013_only_curve_values`). Reading it from an older
+/// file took the next two bits for it and lost the rest of the curve (a
+/// composite path stopped after its first arc).
 fn read_edge_curve(
     reader: &mut DwgMergedReader,
     curve_type: i32,
     out: &mut Vec<AssocCurveValue>,
     depth: usize,
+    r2013: bool,
 ) {
     let point = |reader: &mut DwgMergedReader| AssocCurveValue::Point(reader.read_3bit_double());
     let real = |reader: &mut DwgMergedReader| AssocCurveValue::Real(reader.read_bit_double());
     match curve_type {
-        // Arc and ellipse: three vectors, then four or five reals.
+        // Arc and ellipse: three vectors, then three or four reals, and from
+        // R2013 one more.
         11 | 17 => {
             for _ in 0..3 {
                 out.push(point(reader));
             }
-            let scalar_count = if curve_type == 11 { 4 } else { 5 };
+            let scalar_count = if curve_type == 11 { 3 } else { 4 };
             for _ in 0..scalar_count {
                 out.push(real(reader));
             }
+            out.push(if r2013 {
+                real(reader)
+            } else {
+                AssocCurveValue::Real(0.0)
+            });
         }
         // An unbounded line (a point and its direction) and a line segment
         // (its two ends).
@@ -54,7 +68,7 @@ fn read_edge_curve(
             for _ in 0..safe_count(count, reader) {
                 let part = reader.read_bit_long();
                 out.push(AssocCurveValue::Int(part));
-                read_edge_curve(reader, part, out, depth + 1);
+                read_edge_curve(reader, part, out, depth + 1, r2013);
             }
         }
         _ => {}
@@ -1238,7 +1252,13 @@ pub fn read_associative_data(
                 _ => AssocSubcurveKind::None,
             };
             let mut curve = Vec::new();
-            read_edge_curve(reader, action_type, &mut curve, 0);
+            read_edge_curve(
+                reader,
+                action_type,
+                &mut curve,
+                0,
+                version.r2013_plus(dxf_version),
+            );
             AssociativeData::EdgeActionParam(AssocEdgeActionParam {
                 single_dependency,
                 parameter,

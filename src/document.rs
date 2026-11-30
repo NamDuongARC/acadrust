@@ -3922,6 +3922,64 @@ impl CadDocument {
             .is_some_and(|r| r.iter().any(|h| !h.is_null()))
     }
 
+    /// AWE (T483): the persistent reactors of `target`: an entity's own list,
+    /// or the side list the reader keeps for symbol-table records and objects.
+    pub fn persistent_reactors(&self, target: Handle) -> Vec<Handle> {
+        if let Some(entity) = self.get_entity(target) {
+            return entity.common().reactors.clone();
+        }
+        self.reactors_by_handle
+            .get(&target)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// AWE (T483): make `reactor` a persistent reactor of `target` (an entity
+    /// or a symbol-table record such as a block record). An associative
+    /// dependency attached to an object is one of that object's reactors; the
+    /// reference application drops a dependency its object does not list.
+    /// Does nothing when the reactor is already listed.
+    pub fn add_persistent_reactor(&mut self, target: Handle, reactor: Handle) {
+        if target.is_null() || reactor.is_null() {
+            return;
+        }
+        if self.get_entity(target).is_some() {
+            if let Some(entity) = self.get_entity_mut(target) {
+                let reactors = &mut entity.common_mut().reactors;
+                if !reactors.contains(&reactor) {
+                    reactors.push(reactor);
+                }
+            }
+            return;
+        }
+        let reactors = self.reactors_by_handle.entry(target).or_default();
+        if !reactors.contains(&reactor) {
+            reactors.push(reactor);
+        }
+    }
+
+    /// AWE (T483): the reverse of
+    /// [`add_persistent_reactor`](Self::add_persistent_reactor). Returns
+    /// `true` when `reactor` was listed.
+    pub fn remove_persistent_reactor(&mut self, target: Handle, reactor: Handle) -> bool {
+        if self
+            .get_entity(target)
+            .is_some_and(|entity| entity.common().reactors.contains(&reactor))
+        {
+            if let Some(entity) = self.get_entity_mut(target) {
+                entity.common_mut().reactors.retain(|h| *h != reactor);
+            }
+            return true;
+        }
+        match self.reactors_by_handle.get_mut(&target) {
+            Some(reactors) if reactors.contains(&reactor) => {
+                reactors.retain(|h| *h != reactor);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// AWE (T157c): the original member list of block record `handle` as the
     /// DWG reader saw it (sub-entities included), when it kept one.
     pub fn original_block_members(&self, handle: Handle) -> Option<&[Handle]> {

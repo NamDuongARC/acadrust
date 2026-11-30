@@ -15,7 +15,7 @@ code outside `third_party/acadrust/` is a separate "Larger Work" and is not
 covered by that obligation.
 
 Each fix carries an `AWE (T20/<id>)`, `AWE (T43/<id>)`, `AWE (T72/<id>)`, `AWE (T126/<id>)`, `AWE (T140/<id>)`, `AWE (T213/<id>)` or `AWE (T275/<id>)` comment where its
-Each fix carries an `AWE (T20/<id>)`, `AWE (T43/<id>)`, `AWE (T72/<id>)`, `AWE (T126/<id>)`, `AWE (T140/<id>)`, `AWE (T213/<id>)`, `AWE (T276)`, `AWE (T292)`, `AWE (T292b)` or `AWE (T319)` comment where its
+Each fix carries an `AWE (T20/<id>)`, `AWE (T43/<id>)`, `AWE (T72/<id>)`, `AWE (T126/<id>)`, `AWE (T140/<id>)`, `AWE (T213/<id>)`, `AWE (T276)`, `AWE (T292)`, `AWE (T292b)`, `AWE (T319)`, `AWE (T483)` or `AWE (T499)` comment where its
 logic changed (`grep -rn "AWE (T" third_party/acadrust` lists them); pure
 plumbing such as an added argument at a call site is not commented. The
 complete diff is `git diff <baseline commit> -- third_party/acadrust`. The
@@ -380,3 +380,34 @@ documentation was used.
 | `src/io/dwg/dwg_document_builder.rs` | **R15.** New `drop_unsourced_standard_dimstyle`, called in the handle-collision repair before the DIMSTYLE collisions: a DWG read removes the `Standard` dimension style that `CadDocument::new()` seeded when the source has dimension styles but none named Standard. It stays when the source has no style, when a source DIMSTYLE record did not decode, when the header's current style is not a source style, or when a dimension, leader or tolerance still names Standard. | 14 corpus drawings (R2000–R2007, every style named otherwise) gained one DIMSTYLE on every save: the default, under a fresh handle (or `1B` when free), written as a record and appended to the control's 71/340 list. The reference application's own saves of the same drawings add no style. |
 | `src/io/dwg/dwg_document_builder.rs` | **R15.** `read_dimstyle_control_lists` also reads an R13/R14 DIMSTYLE_CONTROL; it has no list, so the result is an empty list instead of `None`. | 4 corpus R14 drawings: the reference application saves them as 2004/2018 with TABLE 71 = 0 and no 340; AWE listed every style (`None` meant "list all"). Styles added after opening are still appended (T304). |
 | `src/document.rs`, `src/io/dwg/dwg_stream_writers/object_writer/mod.rs` | Doc comments of `dimstyle_control_lists`, `source_dimstyle_control_list` and `write_dimstyle_control` follow. | — |
+
+## T483 changes (associative arrays built by AWE; path-array curves before R2013)
+
+Comments carry `AWE (T483)`. See `docs/design/array-assoc-t483.md` and
+`docs/qa/array-assoc-t483.md` in the AWE CAD repository. Written from
+black-box comparison of drawings the reference CAD application wrote itself
+from public scripts (`tools/acad-compare/t483/*.scr`), saved as 2018, 2010 and
+2004, and from its reaction (AUDIT, ARRAYEDIT) to files AWE wrote; no CAD
+vendor code or documentation was used.
+
+| File | Change | Why |
+|---|---|---|
+| `src/document.rs` | New public `persistent_reactors`, `add_persistent_reactor`, `remove_persistent_reactor`: read and edit the persistent reactors of an entity or of a symbol-table record / object (the reader's side list, which was crate-private). | An associative dependency attached to an object must be one of that object's reactors, block records included; AWE CAD now builds the dependencies of its own associative arrays and had no way to list them on a block record. |
+| `src/io/dwg/assoc_downgrade.rs` | `prepare_for_save` no longer skips a save back to the version the drawing was read from: it then converts only the associative objects that carry no source version (added after the read), which are in the R2013+ layout. `Plan::build` takes the `new_only` flag. | An array network added to a drawing read from DWG 2004/2007/2010 and saved back to that version was written in the R2013+ layout (action at class version 2, parameters owned by the action) into a file that has no such layout. |
+| `src/io/dwg/dwg_stream_readers/object_reader/associative.rs` | `read_edge_curve` takes the R2013 flag. An arc (curve type 11) or ellipse (17) of an `ACDBASSOCEDGEACTIONPARAM` has three or four reals before R2013 and one more from R2013; for an older file the missing real is added as 0.0, so the model holds one layout for every version. | The reader took four/five reals in every version. In a 2004/2007/2010 file it consumed two bits of the next field: a composite path stopped after its first arc (the rest was read as garbage and lost), a single arc or ellipse lost its end. Seen on the path arrays of `tests/fixtures/acad/arrays/arrays-path-t483-ac1024.dwg` (same drawing as `…-ac1032.dwg`; the two bit streams differ only by that real). |
+| `src/objects/associative.rs` | New `AssocEdgeActionParam::r2013_only_curve_values`: walks the curve by type (11, 17, 19, 23, 42, 47) and returns the indexes of the trailing reals that only R2013+ stores. | Used by the writer below; the curve is an untyped value list. |
+| `src/io/dwg/dwg_stream_writers/object_writer/associative.rs` | The `EdgeActionParam` writer leaves those values out before R2013. | A path array saved from 2018 to 2010 or older had two extra bits after each arc/ellipse: the reference application refused a 2010 file whose path was a single arc (`ErrorStatus=53`), and mis-read the rest of a composite path. |
+
+## T499 changes (DXF status of an array-modify action body)
+
+Comments carry `AWE (T499)`. See `docs/qa/array-assoc-t499.md` in the AWE CAD
+repository. Written from black-box comparison of the DXF the reference CAD
+application wrote itself for a drawing built by a public script
+(`tools/acad-compare/t499/acad-replace.scr`) and from its reaction to DXF files
+AWE wrote; no CAD vendor code or documentation was used.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dxf/writer/section_writer/associative.rs` | `ACDBASSOCARRAYMODIFYACTIONBODY`: the status after the `AcDbAssocArrayModifyActionBody` subclass marker is written as group 90 instead of group 70. | The reference application writes `90 status, 90 count, 90 × 3 per location`. With group 70 it read the body but dropped the object that followed it in the file: the associative array whose action came next opened as a plain block reference (seen on a DXF with ten arrays, one of them with a replaced item). |
+| `src/io/dxf/reader/section_reader/associative.rs` | The same record is read with the status in group 90; group 70 is still accepted when present (files written before this fix). | Reading the reference application's DXF took the status for the location count, so the replaced-item locations were lost. |
+

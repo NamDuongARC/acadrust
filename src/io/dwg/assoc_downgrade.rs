@@ -45,10 +45,11 @@ pub(crate) fn prepare_for_save(document: &mut Cow<'_, CadDocument>) {
         return;
     }
     // A save back to the version the drawing came from writes what it read.
-    if document.dwg_source_version == Some(target) {
-        return;
-    }
-    let plan = Plan::build(document.as_ref(), target);
+    // AWE (T483): objects added after the read (no source version) are in the
+    // R2013+ layout whatever the drawing was read from, so they alone still
+    // go through the down-save.
+    let new_only = document.dwg_source_version == Some(target);
+    let plan = Plan::build(document.as_ref(), target, new_only);
     if plan.is_empty() {
         return;
     }
@@ -68,7 +69,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn build(document: &CadDocument, target: DxfVersion) -> Self {
+    fn build(document: &CadDocument, target: DxfVersion, new_only: bool) -> Self {
         let mut plan = Self::default();
         let mut handles: Vec<Handle> = document.objects.keys().copied().collect();
         handles.sort_by_key(|handle| handle.value());
@@ -76,6 +77,9 @@ impl Plan {
             let Some(ObjectType::Associative(object)) = document.objects.get(&handle) else {
                 continue;
             };
+            if new_only && object.source_version.is_some() {
+                continue;
+            }
             if action_param(&object.data).is_some_and(|param| param.is_r2013 != 0) {
                 plan.flagged_params.push(handle);
             }
@@ -389,6 +393,12 @@ mod tests {
             let mut document = r2018_network();
             document.version = target;
             document.dwg_source_version = source;
+            // Objects read from the source file carry its version.
+            for object in document.objects.values_mut() {
+                if let ObjectType::Associative(object) = object {
+                    object.source_version = source;
+                }
+            }
             let mut cow = Cow::Borrowed(&document);
             prepare_for_save(&mut cow);
             assert!(
@@ -396,6 +406,29 @@ mod tests {
                 "{target:?} from {source:?}"
             );
         }
+    }
+
+    /// AWE (T483): a network added to a drawing read from R2004 (no source
+    /// version on its objects) is in the R2013+ layout and is still converted
+    /// when the drawing is saved back as R2004.
+    #[test]
+    fn objects_added_after_the_read_are_converted_on_a_same_version_save() {
+        let mut document = r2018_network();
+        document.version = DxfVersion::AC1018;
+        document.dwg_source_version = Some(DxfVersion::AC1018);
+        let mut cow = Cow::Borrowed(&document);
+        prepare_for_save(&mut cow);
+        assert!(matches!(cow, Cow::Owned(_)));
+        let AssociativeData::Action(action) = &assoc(&cow, 0x101).data else {
+            panic!("action");
+        };
+        assert_eq!(action.class_version, 1);
+        assert!(action.owned_parameters.is_empty() && action.values.is_empty());
+        let AssociativeData::ArrayActionBody(body) = &assoc(&cow, 0x102).data else {
+            panic!("body");
+        };
+        assert_eq!(body.parameter_body.dependencies, vec![Handle::new(0x103)]);
+        assert_eq!(assoc(&cow, 0x103).owner, Handle::new(0x102));
     }
 
     #[test]

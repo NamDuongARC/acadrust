@@ -1046,7 +1046,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.write_assoc_array_body(&value.body)?;
                 self.writer
                     .write_subclass("AcDbAssocArrayModifyActionBody")?;
-                self.writer.write_i16(70, value.status)?;
+                // AWE (T499): the reference application writes the status as
+                // group 90, like the counts after it; with group 70 it drops
+                // the object that follows this body.
+                self.writer.write_i32(90, i32::from(value.status))?;
                 self.writer
                     .write_i32(90, value.item_locations.len() as i32)?;
                 for location in &value.item_locations {

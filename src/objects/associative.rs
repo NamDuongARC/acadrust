@@ -982,6 +982,70 @@ pub struct AssocEdgeActionParam {
     pub curve: Vec<AssocCurveValue>,
 }
 
+impl AssocEdgeActionParam {
+    /// AWE (T483): indexes in `curve` of the values that only the R2013+ DWG
+    /// layout stores: the last real of every arc (type 11) and ellipse (type
+    /// 17), also inside a composite curve (type 47). `curve` always holds the
+    /// R2013+ layout; a writer for an older version leaves these out. Empty
+    /// when `curve` does not have the expected shape (it is then written as
+    /// it is).
+    pub fn r2013_only_curve_values(&self) -> Vec<usize> {
+        fn walk(
+            values: &[AssocCurveValue],
+            position: &mut usize,
+            curve_type: i32,
+            out: &mut Vec<usize>,
+            depth: usize,
+        ) -> Option<()> {
+            let take = |position: &mut usize, count: usize| {
+                (*position + count <= values.len()).then(|| *position += count)
+            };
+            match curve_type {
+                11 | 17 => {
+                    take(position, if curve_type == 11 { 6 } else { 7 })?;
+                    let AssocCurveValue::Real(_) = values.get(*position)? else {
+                        return None;
+                    };
+                    out.push(*position);
+                    *position += 1;
+                }
+                19 | 23 => take(position, 2)?,
+                42 => {
+                    take(position, 4)?;
+                    for _ in 0..3 {
+                        let AssocCurveValue::Int(length) = values.get(*position)? else {
+                            return None;
+                        };
+                        take(position, 3)?;
+                        take(position, usize::try_from(*length).ok()?)?;
+                    }
+                }
+                47 if depth < 8 => {
+                    let AssocCurveValue::Int(count) = values.get(*position)? else {
+                        return None;
+                    };
+                    *position += 1;
+                    for _ in 0..*count {
+                        let AssocCurveValue::Int(part) = values.get(*position)? else {
+                            return None;
+                        };
+                        *position += 1;
+                        walk(values, position, *part, out, depth + 1)?;
+                    }
+                }
+                _ => {}
+            }
+            Some(())
+        }
+        let mut out = Vec::new();
+        let mut position = 0;
+        match walk(&self.curve, &mut position, self.action_type, &mut out, 0) {
+            Some(()) if position == self.curve.len() => out,
+            _ => Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AssocCurveValue {

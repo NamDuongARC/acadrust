@@ -964,7 +964,20 @@ impl<'a> DwgObjectWriter<'a> {
                 self.write_assoc_handle(DwgReferenceType::HardOwnership, value.parameter);
                 self.writer.write_bit(value.has_action);
                 self.writer.write_bit_long(value.action_type);
-                for item in &value.curve {
+                // AWE (T483): before R2013 an arc or ellipse has no trailing
+                // real. Writing it shifted everything after it by two bits:
+                // the reference application dropped the path dependency of a
+                // path array saved as 2007, and refused a 2010 file whose
+                // path was a single arc.
+                let skipped = if self.version.r2013_plus(self.dxf_version) {
+                    Vec::new()
+                } else {
+                    value.r2013_only_curve_values()
+                };
+                for (index, item) in value.curve.iter().enumerate() {
+                    if skipped.contains(&index) {
+                        continue;
+                    }
                     match item {
                         AssocCurveValue::Bool(value) => self.writer.write_bit(*value),
                         AssocCurveValue::Int(value) => self.writer.write_bit_long(*value),

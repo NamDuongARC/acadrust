@@ -1653,7 +1653,14 @@ impl<'a> SectionReader<'a> {
                 };
                 if canonical == "ASSOCARRAYMODIFYACTIONBODY" {
                     let mut cursor = AssocCursor::new(&record, "AcDbAssocArrayModifyActionBody");
-                    let status = cursor.i16(70);
+                    // AWE (T499): the status is group 90 (reference
+                    // application); group 70 only in files this library
+                    // wrote before the fix.
+                    let status = if cursor.entries.iter().any(|(code, _)| *code == 70) {
+                        cursor.i16(70)
+                    } else {
+                        cursor.i16(90)
+                    };
                     let count = cursor.i32(90).max(0).min(100_000);
                     let mut item_locations = Vec::with_capacity(count as usize);
                     for _ in 0..count {
