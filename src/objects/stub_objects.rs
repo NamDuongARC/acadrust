@@ -454,6 +454,24 @@ pub(crate) fn store_visual_style_roundtrip(document: &mut crate::document::CadDo
         value: XRecordValue::String(text),
     };
     for (handle, properties) in styles {
+        // AWE (T545): the record this style already has (read from the file).
+        let existing: Vec<XRecordEntry> = document
+            .extension_dictionary_handle(handle)
+            .and_then(|dictionary| match document.objects.get(&dictionary) {
+                Some(ObjectType::Dictionary(dictionary)) => dictionary.get("ACAD_XREC_ROUNDTRIP"),
+                _ => None,
+            })
+            .and_then(|record| match document.objects.get(&record) {
+                Some(ObjectType::XRecord(record)) => Some(record.entries.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let existing_value = |name: &str| {
+            existing
+                .windows(2)
+                .find(|pair| pair[0].code == 102 && pair[0].value.as_string() == Some(name))
+                .map(|pair| pair[1].clone())
+        };
         let mut group = Vec::new();
         for (index, property) in properties.iter().enumerate().take(58).skip(28) {
             let name = format!("RTVSPost2010Prop{index}");
@@ -510,13 +528,42 @@ pub(crate) fn store_visual_style_roundtrip(document: &mut crate::document::CadDo
                 value: XRecordValue::Int16(property.enabled),
             });
         }
-        // One flag per property id; the ids after the 58 properties are on.
+        // One flag per property id; the ids after the 58 properties keep the
+        // flag the record already holds (AWE T545: AutoCAD files hold 0 there
+        // as often as 1), and are on otherwise.
         for index in 0..63 {
-            group.push(key(format!("RTVSPropertyOp{index}")));
+            let name = format!("RTVSPropertyOp{index}");
+            let enabled = properties
+                .get(index)
+                .map(|p| p.enabled)
+                .or_else(|| match existing_value(&name) {
+                    Some(XRecordEntry {
+                        value: XRecordValue::Int16(flag),
+                        ..
+                    }) => Some(flag),
+                    _ => None,
+                })
+                .unwrap_or(1);
+            group.push(key(name));
             group.push(XRecordEntry {
                 code: 70,
-                value: XRecordValue::Int16(properties.get(index).map_or(1, |p| p.enabled)),
+                value: XRecordValue::Int16(enabled),
             });
+        }
+        // AWE (T545): a record that already says all of this (the style was
+        // not edited since it was read) stays as the file had it. Rebuilding
+        // it reordered the groups and changed the flags above on every save
+        // of 179 of 587 real R2004/R2007 drawings.
+        let unchanged = !existing.is_empty()
+            && group.chunks(2).all(|pair| {
+                pair.len() == 2
+                    && pair[0]
+                        .value
+                        .as_string()
+                        .is_some_and(|name| existing_value(name).as_ref() == Some(&pair[1]))
+            });
+        if unchanged {
+            continue;
         }
         let record = document.ensure_xrecord(handle, "ACAD_XREC_ROUNDTRIP");
         let Some(ObjectType::XRecord(record)) = document.objects.get_mut(&record) else {

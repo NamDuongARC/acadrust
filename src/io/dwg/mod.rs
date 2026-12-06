@@ -47,6 +47,10 @@ pub(crate) fn unwind_message(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "Record decoder failed".to_string())
 }
 
+// AWE (T575): E8 reads, linetype records sharing a name.
+#[cfg(test)]
+mod read_e8_t575;
+
 #[cfg(test)]
 mod unwind_tests {
     #[test]

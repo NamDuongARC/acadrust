@@ -3718,7 +3718,10 @@ fn read_table_cell(reader: &mut DwgMergedReader, version: DwgVersion) -> TableCe
         cell.custom_data_items
             .push(read_custom_table_data(reader, version));
     }
-    cell.has_linked_data = reader.read_bit_long() == 1;
+    // AWE (T575): a flag set, not a boolean. AC1024 drawing E8 w0010 stores 3
+    // on cells of a table linked to a data link, followed by the link
+    // block; reading only 1 as "linked" misread every such cell.
+    cell.has_linked_data = reader.read_bit_long() & 1 != 0;
     if cell.has_linked_data {
         let handle = reader.read_handle();
         cell.data_link_handle = (handle != 0).then(|| Handle::from(handle));
@@ -3974,8 +3977,13 @@ fn read_legacy_table_style_override(reader: &mut DwgMergedReader) -> LegacyTable
     if flags & 0x0001 != 0 {
         value.title_suppressed = Some(reader.read_bit());
     }
+    // AWE (T511): the header-row override has no value bit; the flag alone
+    // means the header row is suppressed. Reading a bit here shifted the rest
+    // of the record by one, so a table with this override (a table-break
+    // fragment after the first, or a table with its header turned off) could
+    // not be read from a 2004/2007 file.
     if flags & 0x0002 != 0 {
-        value.header_suppressed = Some(reader.read_bit());
+        value.header_suppressed = Some(true);
     }
     if flags & 0x0004 != 0 {
         value.flow_direction = Some(reader.read_bit_short());
@@ -6060,6 +6068,53 @@ mod tests {
         let data = writer.merge();
         let hsb = writer.handle_start_bits();
         DwgMergedReader::new(data, dxf, hsb)
+    }
+
+    /// AWE (T575, E8 w0010): the cell's linked-data field is a flag set; the
+    /// AC1024 drawing stores 3 and the data-link block follows. Reading only
+    /// 1 as linked shifted the rest of the table (first cell of row 2).
+    #[test]
+    fn a_cell_with_linked_data_flags_3_reads_its_data_link() {
+        use crate::io::dwg::dwg_reference_type::DwgReferenceType;
+        for flags in [1, 3] {
+            let mut reader = make_reader(DwgVersion::AC24, DxfVersion::AC1024, |w| {
+                w.save_position_for_size();
+                w.write_bit_long(4); // cell state
+                w.write_variable_text(""); // tooltip
+                w.write_bit_long(0); // custom data
+                w.write_bit_long(0); // no custom data items
+                w.write_bit_long(flags); // linked data
+                w.write_handle(DwgReferenceType::SoftPointer, 0x77);
+                w.write_bit_long(32); // rows
+                w.write_bit_long(3); // columns
+                w.write_bit_long(0);
+                w.write_bit_long(1); // one content
+                w.write_bit_long(1); // value
+                w.write_bit_long(0); // value flags
+                w.write_bit_long(1); // long
+                w.write_bit_long(7);
+                w.write_bit_long(0); // unit type
+                w.write_variable_text("");
+                w.write_variable_text("");
+                w.write_bit_long(0); // no attributes
+                w.write_bit_short(0); // no content format
+                w.write_bit_long(0); // cell style type
+                w.write_bit_short(0); // no cell style data
+                w.write_bit_long(0); // style id
+                w.write_bit_long(0); // no geometry
+                w.write_bit_long(0x1234); // sentinel
+            });
+            let size = reader.read_raw_long();
+            reader.setup_text_and_handle(size);
+            let cell = read_table_cell(&mut reader, DwgVersion::AC24);
+            assert_eq!(reader.read_bit_long(), 0x1234, "flags {flags}");
+            reader.check_error().expect("cell");
+            assert!(cell.has_linked_data, "flags {flags}");
+            assert_eq!(cell.data_link_handle, Some(Handle::from(0x77u64)));
+            assert_eq!((cell.data_link_rows, cell.data_link_columns), (32, 3));
+            assert_eq!(cell.contents.len(), 1);
+            assert_eq!(cell.contents[0].value.numeric_value, 7.0);
+        }
     }
 
     #[test]

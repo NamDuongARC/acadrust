@@ -1,6 +1,7 @@
 //! AWE (T275/E2): write a custom object kept as source DWG bytes as an
-//! `ACAD_PROXY_OBJECT` when the save targets another version. See
-//! [`crate::io::dwg::raw_proxy`].
+//! `ACAD_PROXY_OBJECT` when the save targets another version, or (AWE T563)
+//! as an object of its own class when its class data needs no re-encoding.
+//! See [`crate::io::dwg::raw_proxy`].
 
 use super::{common, DwgObjectWriter};
 use crate::io::dwg::raw_proxy::{
@@ -10,23 +11,29 @@ use crate::objects::ProxyObject;
 use crate::types::{DxfVersion, Handle};
 
 impl DwgObjectWriter<'_> {
-    /// Whether a custom object read from `source` is written as a proxy to
-    /// this writer's target.
+    /// Whether a custom object read from `source` is written to this
+    /// writer's target as a proxy, or (`native`, AWE T563) as an object of
+    /// its own class.
     pub(super) fn raw_proxy_writable(
         &self,
         class_name: &str,
         raw: &[u8],
         handle_bits: i64,
         source: Option<DxfVersion>,
+        native: bool,
     ) -> bool {
-        custom_object_save(
-            self.document,
-            class_name,
-            raw,
-            handle_bits,
-            source,
-            self.dxf_version,
-        ) == CustomObjectSave::Proxy
+        matches!(
+            custom_object_save(
+                self.document,
+                class_name,
+                raw,
+                handle_bits,
+                source,
+                self.dxf_version,
+                native,
+            ),
+            CustomObjectSave::Proxy | CustomObjectSave::Native
+        )
     }
 
     /// Write the source record `raw` of a custom object as a proxy object.
@@ -35,24 +42,38 @@ impl DwgObjectWriter<'_> {
     /// model when it keeps them (AEC objects); otherwise they come from the
     /// source record. Objects that cannot be kept are not written; the
     /// dictionaries that list them leave them out through
-    /// `is_writable_object`.
+    /// `is_writable_object`. `native` allows writing the object under its own
+    /// class instead ([`CustomObjectSave::Native`], AWE T563).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn write_raw_object_as_proxy(
         &mut self,
         handle: Handle,
         owner: Handle,
         class_name: &str,
+        cpp_class_name: &str,
         raw: &[u8],
         handle_bits: i64,
         source: DxfVersion,
         links: Option<(&[Handle], Option<Handle>)>,
+        native: bool,
     ) {
-        if !self.raw_proxy_writable(class_name, raw, handle_bits, Some(source)) {
+        let save = custom_object_save(
+            self.document,
+            class_name,
+            raw,
+            handle_bits,
+            Some(source),
+            self.dxf_version,
+            native,
+        );
+        if !matches!(save, CustomObjectSave::Proxy | CustomObjectSave::Native) {
             return;
         }
         let Ok(body) = parse_raw_object(raw, handle_bits, source) else {
             return;
         };
-        let class_id = self.class_type_code(class_name, 0);
+        // AWE (T545): the C++ name picks the class when two share the DXF name.
+        let class_id = self.class_type_code_of(class_name, cpp_class_name, 0);
         if class_id < 500 {
             return;
         }
@@ -70,6 +91,26 @@ impl DwgObjectWriter<'_> {
         } else {
             self.transcode_source_eed(body.eed, source)
         };
+        if save == CustomObjectSave::Native {
+            // AWE (T563/E1-CLS): the record of its own class, as the reference
+            // CAD application writes it: common header for the target, the
+            // class data bits as filed, then the handle references. An R2004
+            // record has no string-stream flag; the bit the R2007 record ends
+            // its data with is not part of `payload`.
+            self.write_complete_non_entity_data(
+                class_id,
+                handle,
+                owner,
+                &reactors,
+                &xdictionary,
+                eed,
+                false,
+            );
+            self.write_payload_bits(&body.payload);
+            self.write_proxy_references(&body.references);
+            self.register_object(handle);
+            return;
+        }
         let dwg_version = proxy_data_format(source);
         // The maintenance release the bytes were filed in: the file header's
         // when they come from the drawing's own source file.

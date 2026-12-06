@@ -836,6 +836,7 @@ impl DwgDocumentBuilder {
         document.vx_table.clear();
         document.vx_control_entries.clear();
         document.unlisted_records.clear();
+        document.truncated_block_lists.clear();
         let mut handles = self.obj_reader.handles();
         // Decode records in handle order. Polyline children are put back into
         // drawing order afterwards: the owned-handle list on R2004+, or the
@@ -1317,7 +1318,35 @@ impl DwgDocumentBuilder {
                 && matches!(failure.type_code, OBJ_VPENT_HDR | OBJ_VPENT_HDR_CONTROL);
             let unlisted = SymbolTableKind::of_record(failure.type_code)
                 .is_some_and(|kind| control_lists.lists(kind, failure.handle) == Some(false));
-            let (code, message) = if legacy_vx {
+            // AWE (T575, E8): type code 0x37 is the reference application's
+            // AcDbFontTableRecord; its records hold only a handle and an
+            // empty EED list, so they fail as table records. Its RECOVER
+            // keeps every one of them and its save leaves them all out (the
+            // saved drawing then opens normally). Strict and recover reads
+            // keep their source bytes as unlisted records, with a warning,
+            // so a drawing whose only damage they are opens without RECOVER;
+            // `CadDocument::drop_font_table_records` leaves them out of a save.
+            let font_table = failure.type_code == OBJ_FONT_TABLE_RECORD
+                && liveness::raw_source_record(&self.obj_reader, failure.offset, failure.type_code)
+                    .map(|raw| {
+                        document.raw_records.insert(
+                            failure.handle,
+                            (failure.type_code, std::sync::Arc::new(raw)),
+                        );
+                        document
+                            .unlisted_records
+                            .insert(Handle::from(failure.handle));
+                    })
+                    .is_some();
+            let (code, message) = if font_table {
+                (
+                    "font-table-record-kept",
+                    format!(
+                        "Kept font table record (type code {}) at handle {:#X} as raw data",
+                        failure.type_code, failure.handle
+                    ),
+                )
+            } else if legacy_vx {
                 (
                     "legacy-vx-record-ignored",
                     format!(
@@ -1348,7 +1377,7 @@ impl DwgDocumentBuilder {
                 skipped_pass1 += 1;
                 (failure.code, failure.message)
             };
-            let mild = legacy_vx || unlisted;
+            let mild = legacy_vx || unlisted || font_table;
             self.notifications.notify(
                 if mild {
                     NotificationType::Warning
@@ -1576,6 +1605,10 @@ impl DwgDocumentBuilder {
         });
         let eed_is_wide = self.obj_reader.version().r2007_plus();
         let mut cleared_default_vports = false;
+        // AWE (T575): linetype records imported from this file, so a second
+        // record of the same name is kept beside the first instead of
+        // replacing it.
+        let mut imported_linetypes: HashSet<u64> = HashSet::new();
         if parsed_entries
             .iter()
             .any(|entry| matches!(entry, ParsedEntry::Layer(..)))
@@ -1795,8 +1828,23 @@ impl DwgDocumentBuilder {
                             }
                         })
                         .collect();
-                    let _ = document.line_types.remove(&data.name);
-                    let _ = document.line_types.add(lt);
+                    // AWE (T575): a source record replaces the default of
+                    // its name, but never another source record. Real
+                    // drawings hold two linetypes of one name (AC1015 w0079:
+                    // the reference application's AUDIT reports the duplicate
+                    // name and keeps both); replacing dropped one of them on
+                    // open and on every save.
+                    let twin_from_file =
+                        document.line_types.get(&data.name).is_some_and(|existing| {
+                            imported_linetypes.contains(&existing.handle.value())
+                        });
+                    imported_linetypes.insert(*h);
+                    if twin_from_file {
+                        document.line_types.add_allow_duplicate(lt);
+                    } else {
+                        let _ = document.line_types.remove(&data.name);
+                        let _ = document.line_types.add(lt);
+                    }
                 }
                 ParsedEntry::DimStyle(h, data) => {
                     let mut ds = crate::tables::DimStyle::new(&data.name);
@@ -2100,16 +2148,52 @@ impl DwgDocumentBuilder {
         for entry in &parsed_entries {
             if let ParsedEntry::Block(h, data) = entry {
                 let br_handle = Handle::from(*h);
+                // AWE (T565): only the part of the owned list before its first
+                // dangling handle makes the block's contents (E3). AWE (T575):
+                // a recover read skips the dangling handles instead, as the
+                // reference application's RECOVER does.
+                let listed: Vec<u64> = if self.failsafe {
+                    owned_list_without_dangling(&data.entity_handles, &handles)
+                } else {
+                    owned_list_before_dangling(&data.entity_handles, &handles).to_vec()
+                };
+                let listed = listed.as_slice();
+                // AWE (T575): a strict read that ends the list early while
+                // later entries name records the file holds says so: those
+                // entities stay unlisted (kept, not drawn) and RECOVER would
+                // keep them in the block.
+                if !self.failsafe && listed.len() < data.entity_handles.len() {
+                    let left_out = data.entity_handles[listed.len()..]
+                        .iter()
+                        .filter(|&&eh| eh != 0 && handles.binary_search(&eh).is_ok())
+                        .count();
+                    if left_out > 0 {
+                        document.truncated_block_lists.push((br_handle, left_out));
+                        let message = format!(
+                            "Entity list of block record {:#X} ends at dangling handle {:#X}; {} listed entities after it are kept outside the block (RECOVER keeps them in it)",
+                            h,
+                            data.entity_handles[listed.len()],
+                            left_out
+                        );
+                        self.notifications
+                            .notify(NotificationType::Warning, message.clone());
+                        let mut diagnostic = ReadDiagnostic::new(
+                            "owned-list-truncated",
+                            ReadStage::RecordStream,
+                            message,
+                        );
+                        diagnostic.section = Some("AcDb:AcDbObjects".to_string());
+                        diagnostic.record_handle = Some(*h);
+                        diagnostic.record_type = Some(OBJ_BLOCK_HEADER.to_string());
+                        push_read_diagnostic(&mut diagnostics, diagnostic);
+                    }
+                }
                 // Save original entity_handles from the DWG binary for the writer
-                let orig_handles: Vec<Handle> = data
-                    .entity_handles
-                    .iter()
-                    .map(|&eh| Handle::from(eh))
-                    .collect();
+                let orig_handles: Vec<Handle> = listed.iter().map(|&eh| Handle::from(eh)).collect();
                 document
                     .block_entity_handles
                     .insert(br_handle, orig_handles);
-                for &eh in &data.entity_handles {
+                for &eh in listed {
                     binary_entity_owner.insert(Handle::from(eh), br_handle);
                 }
             }
@@ -2189,8 +2273,21 @@ impl DwgDocumentBuilder {
                     .is_some_and(|value| value.trim() == "2")
         });
         document.reserve_loaded_entities(pass2_records.len());
-        // Pass 2 also contains graphical entities. Reserve non-entity storage
-        // from decoded object batches below, rather than from all record handles.
+        // AWE (T566): size the object table once for every non-entity record.
+        // Growing it batch by batch rehashed every `ObjectType` (2 KB inline)
+        // several times: a quarter of the read of a drawing with 270 000
+        // objects. Records that decode to no object only leave slack.
+        let object_records = pass2_records
+            .iter()
+            .filter(|&&(_, _, _, type_code)| {
+                if type_code >= 500 {
+                    !entity_class_numbers.contains(&type_code)
+                } else {
+                    !is_entity_type(type_code)
+                }
+            })
+            .count();
+        document.objects.reserve(object_records);
 
         let source_version = document.version;
         let model_space_block_handle = document.header.model_space_block_handle;
@@ -2911,7 +3008,12 @@ impl DwgDocumentBuilder {
                     for entity in &chain {
                         binary_entity_owner.insert(*entity, owner);
                     }
-                    if liveness::chain_is_complete(&chain, last) {
+                    // AWE (T565): an xref record stores no entity chain; it
+                    // owns nothing of its own in this drawing.
+                    if liveness::chain_is_complete(&chain, last)
+                        || data.is_xref
+                        || data.is_xref_overlay
+                    {
                         complete_entity_lists.insert(owner);
                     }
                     document.block_entity_handles.insert(owner, chain);
@@ -2920,8 +3022,17 @@ impl DwgDocumentBuilder {
         } else {
             for entry in &parsed_entries {
                 if let ParsedEntry::Block(handle, data) = entry {
-                    // An xref record stores no owned list.
-                    if !data.is_xref && !data.is_xref_overlay && data.owned_object_count.is_some() {
+                    // AWE (T565): an xref record stores no owned list: its
+                    // contents come from the external drawing, and AutoCAD
+                    // does not count an entity of this drawing whose owner is
+                    // the xref record (w0048: 7 TEXT). Treat its list as
+                    // complete and empty, so such entities are unlisted
+                    // (kept, in no list) instead of members.
+                    if r2004_entity_list_is_complete(
+                        data.is_xref,
+                        data.is_xref_overlay,
+                        data.owned_object_count,
+                    ) {
                         complete_entity_lists.insert(Handle::from(*handle));
                     }
                 }
@@ -3493,16 +3604,23 @@ impl DwgDocumentBuilder {
                 });
                 // Objects keep their EED in `eed_by_handle`; decode it the
                 // same way so the DXF writer can write it after the object.
-                let mut object_xdata = HashMap::new();
-                for (handle, blocks) in &document.eed_by_handle {
-                    match document.objects.get(handle) {
+                // AWE (T566): pick the owners first, then decode in parallel
+                // into a table sized once (a drawing had 210 000 objects with
+                // EED, decoded one by one into a growing map).
+                let owners: Vec<(Handle, &Vec<(u64, Vec<u8>)>)> = document
+                    .eed_by_handle
+                    .iter()
+                    .filter(|(handle, _)| match document.objects.get(handle) {
                         // FIELD decodes its XDATA onto `Field::xdata` itself.
-                        Some(crate::objects::ObjectType::Field(_)) => continue,
-                        None if document.get_entity(*handle).is_some() => continue,
-                        _ => {}
-                    }
+                        Some(crate::objects::ObjectType::Field(_)) => false,
+                        None => document.get_entity(**handle).is_none(),
+                        _ => true,
+                    })
+                    .map(|(handle, blocks)| (*handle, blocks))
+                    .collect();
+                let decoded = filter_map_slice(&owners, |(handle, blocks)| {
                     let mut xdata = crate::xdata::ExtendedData::default();
-                    for (app_handle, bytes) in blocks {
+                    for (app_handle, bytes) in blocks.iter() {
                         let Some(name) = app_name_by_handle.get(app_handle) else {
                             continue;
                         };
@@ -3516,11 +3634,9 @@ impl DwgDocumentBuilder {
                             xdata.add_record(record);
                         }
                     }
-                    if !xdata.is_empty() {
-                        object_xdata.insert(*handle, xdata);
-                    }
-                }
-                document.object_xdata = object_xdata;
+                    (!xdata.is_empty()).then_some((*handle, xdata))
+                });
+                document.object_xdata = decoded.into_iter().collect();
             }
         }
         // AWE (T274/R5, R6): a pre-R2007 drawing keeps its R2007+ DIMSTYLE
@@ -4020,12 +4136,21 @@ impl DwgDocumentBuilder {
         Self::number_paper_space_viewports(document);
         document.ensure_model_layout();
 
-        document.original_objects = document
+        // AWE (T566): keep the as-read image only of the object kinds whose
+        // writer compares against it, each at its own size, in a map sized
+        // once (see `OriginalObject`).
+        let originals: Vec<(Handle, crate::document::OriginalObject)> = document
             .objects
             .iter()
-            .filter(|(handle, _)| document.raw_records.contains_key(&handle.value()))
-            .map(|(handle, object)| (*handle, object.clone()))
+            .filter(|(handle, object)| {
+                crate::document::OriginalObject::kept(object)
+                    && document.raw_records.contains_key(&handle.value())
+            })
+            .filter_map(|(handle, object)| {
+                Some((*handle, crate::document::OriginalObject::of(object)?))
+            })
             .collect();
+        document.original_objects = originals.into_iter().collect();
         if perf {
             eprintln!(
                 "[perf] dwg-build repair={:.1}ms",
@@ -8792,6 +8917,143 @@ mod tests {
     }
 
     #[test]
+    fn owned_list_ends_at_the_first_handle_missing_from_the_object_map() {
+        // AWE (T565/E3). Sorted, as the builder passes the object map.
+        let source = [0x10u64, 0x11, 0x12, 0x20, 0x21];
+        assert_eq!(
+            owned_list_before_dangling(&[0x10, 0x11, 0x12, 0x99, 0x98, 0x20, 0x21], &source),
+            &[0x10, 0x11, 0x12]
+        );
+        // Nothing dangling: the whole list.
+        assert_eq!(
+            owned_list_before_dangling(&[0x21, 0x10, 0x20], &source),
+            &[0x21, 0x10, 0x20]
+        );
+        // A null entry does not end the list.
+        assert_eq!(
+            owned_list_before_dangling(&[0x10, 0, 0x11], &source),
+            &[0x10, 0, 0x11]
+        );
+        // Dangling first entry: the block holds nothing.
+        assert!(owned_list_before_dangling(&[0x99, 0x10], &source).is_empty());
+        assert!(owned_list_before_dangling(&[], &source).is_empty());
+    }
+
+    #[test]
+    fn a_recover_read_skips_the_dangling_handles_of_an_owned_list() {
+        // AWE (T575, E8 w0063). Sorted, as the builder passes the object map.
+        let source = [0x10u64, 0x11, 0x12, 0x20, 0x21];
+        assert_eq!(
+            owned_list_without_dangling(&[0x10, 0x99, 0x11, 0x98, 0x20, 0x21], &source),
+            vec![0x10, 0x11, 0x20, 0x21]
+        );
+        assert_eq!(
+            owned_list_without_dangling(&[0x99, 0x10, 0, 0x12], &source),
+            vec![0x10, 0, 0x12]
+        );
+        assert!(owned_list_without_dangling(&[0x99, 0x98], &source).is_empty());
+        assert!(owned_list_without_dangling(&[], &source).is_empty());
+    }
+
+    #[test]
+    fn entities_after_a_dangling_list_entry_are_unlisted_and_kept() {
+        // AWE (T565/E3): as pass 1 and the ownership post-pass of the builder
+        // do it for an R2004+ `*Model_Space` list [a, b, <dangling>, c].
+        let mut document = CadDocument::new();
+        let model = document.header.model_space_block_handle;
+        let add = |document: &mut CadDocument| {
+            let mut line = Line::new();
+            line.common.owner_handle = model;
+            line.common.entity_mode = Some(2);
+            document.add_loaded_entity(EntityType::Line(line))
+        };
+        let a = add(&mut document);
+        let b = add(&mut document);
+        let c = add(&mut document);
+        let dangling = Handle::new(c.value() + 0x100);
+        let mut source: Vec<u64> = vec![a.value(), b.value(), c.value(), model.value()];
+        source.sort_unstable();
+        let list = [a.value(), b.value(), dangling.value(), c.value()];
+
+        let listed = owned_list_before_dangling(&list, &source);
+        let mut owners = foldhash::HashMap::default();
+        for &handle in listed {
+            owners.insert(Handle::from(handle), model);
+        }
+        document
+            .block_entity_handles
+            .insert(model, listed.iter().map(|&h| Handle::from(h)).collect());
+        let mut complete = foldhash::HashSet::default();
+        assert!(r2004_entity_list_is_complete(
+            false,
+            false,
+            Some(list.len() as i32)
+        ));
+        complete.insert(model);
+
+        DwgDocumentBuilder::rebuild_block_membership_with_lists(
+            &mut document,
+            Some(&owners),
+            None,
+            Some(&complete),
+        );
+
+        let model_block = document
+            .block_records
+            .iter()
+            .find(|record| record.handle == model)
+            .unwrap();
+        assert_eq!(model_block.entity_handles, vec![a, b]);
+        assert!(document.is_unlisted_record(c));
+        assert!(!document.is_unlisted_record(a));
+        assert!(!document.is_unlisted_record(b));
+        let kept = document.get_entity(c).expect("kept, not dropped");
+        assert_eq!(kept.common().owner_handle, model);
+    }
+
+    #[test]
+    fn entity_owned_by_an_xref_record_is_unlisted_not_a_member() {
+        // AWE (T565): T549 w0048, 7 TEXT whose owner is an xref block record.
+        // The record stores no list; AutoCAD does not count them.
+        assert!(r2004_entity_list_is_complete(true, false, None));
+        assert!(r2004_entity_list_is_complete(false, true, None));
+        assert!(!r2004_entity_list_is_complete(false, false, None));
+
+        let mut document = CadDocument::new();
+        let mut xref = crate::tables::BlockRecord::new("T565_XREF");
+        xref.handle = document.allocate_handle();
+        xref.flags.is_xref = true;
+        let xref_handle = xref.handle;
+        document.block_records.add(xref).unwrap();
+        let mut text = Text::new();
+        text.common.owner_handle = xref_handle;
+        text.common.entity_mode = Some(0);
+        let text = document.add_loaded_entity(EntityType::Text(text));
+        let owners = foldhash::HashMap::default();
+        let mut complete = foldhash::HashSet::default();
+        complete.insert(xref_handle);
+
+        DwgDocumentBuilder::rebuild_block_membership_with_lists(
+            &mut document,
+            Some(&owners),
+            None,
+            Some(&complete),
+        );
+
+        let record = document
+            .block_records
+            .iter()
+            .find(|record| record.handle == xref_handle)
+            .unwrap();
+        assert!(record.entity_handles.is_empty());
+        assert!(document.is_unlisted_record(text));
+        assert_eq!(
+            document.get_entity(text).unwrap().common().owner_handle,
+            xref_handle
+        );
+    }
+
+    #[test]
     fn dedupe_keeps_the_shared_name_on_the_listed_twin() {
         let blocks = vec![(0x30u64, "DOOR".to_string()), (0x40u64, "DOOR".to_string())];
         let unlisted: HashSet<u64> = [0x30u64].into_iter().collect();
@@ -9039,6 +9301,54 @@ fn decode_section_view_style(
         arrow_end_handle: arrow_end,
         arrow_is_default: arrow_start == 0 && arrow_end == 0,
     })
+}
+
+/// AWE (T276/T565): whether an R2004+ block record's source list (cut by
+/// [`owned_list_before_dangling`]) is all the block holds, so an entity it
+/// does not name is unlisted. An xref record stores no list and holds nothing
+/// of this drawing: its contents come from the external file.
+fn r2004_entity_list_is_complete(
+    is_xref: bool,
+    is_xref_overlay: bool,
+    owned_object_count: Option<i32>,
+) -> bool {
+    is_xref || is_xref_overlay || owned_object_count.is_some()
+}
+
+/// AWE (T565/E3): the part of an R2004+ block record's owned-entity list
+/// that makes the block's contents: the entries before the first handle the
+/// source object map (`source_handles`, sorted) does not hold.
+///
+/// Observed on a real AC1018 drawing (T549 w0085): the `*Model_Space` list
+/// names 2 607 entities, then 5 handles absent from the object map, then
+/// 1 637 more entities; AutoCAD 2023 counts exactly the first 2 607 in model
+/// space. The entities after the break stay in the drawing as unlisted
+/// records (kept on save, never drawn). A null entry does not end the list,
+/// nor does a handle the map holds but this reader could not decode: that
+/// record is in the file.
+fn owned_list_before_dangling<'a>(list: &'a [u64], source_handles: &[u64]) -> &'a [u64] {
+    let end = list
+        .iter()
+        .position(|&handle| handle != 0 && source_handles.binary_search(&handle).is_err())
+        .unwrap_or(list.len());
+    &list[..end]
+}
+
+/// AWE (T575): the owned-entity list a recover read keeps: every entry the
+/// source object map (`source_handles`, sorted) holds, in list order, with
+/// the dangling handles dropped instead of ending the list.
+///
+/// Observed on a real AC1032 drawing (E8 w0063, which the reference
+/// application only opens through RECOVER): the `*Model_Space` list names
+/// 533 handles of which 18 are in the object map, scattered through the
+/// list; after RECOVER the application counts exactly those 18 entities in
+/// model space. Ending the list at its first dangling handle kept 4, and
+/// left 1 294 entities of ordinary blocks out of their blocks the same way.
+fn owned_list_without_dangling(list: &[u64], source_handles: &[u64]) -> Vec<u64> {
+    list.iter()
+        .copied()
+        .filter(|&handle| handle == 0 || source_handles.binary_search(&handle).is_ok())
+        .collect()
 }
 
 /// DWG stores the spatial-filter transforms row-major (unlike DXF code 40,

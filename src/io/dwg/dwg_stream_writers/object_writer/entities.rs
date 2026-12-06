@@ -71,7 +71,9 @@ impl<'a> DwgObjectWriter<'a> {
     ) {
         let body = Self::architecture_record_body(data, self.dxf_version)
             .expect("Arch class record was validated before writing");
-        let type_code = self.class_type_code(&data.dxf_name, body.type_code);
+        // AWE (T545): by DXF and C++ name, as two classes may share the DXF name.
+        let type_code =
+            self.class_type_code_of(&data.dxf_name, &data.cpp_class_name, body.type_code);
         self.pending_has_ds_data = body.has_ds_data;
         self.entity_preamble(type_code, &entity.common);
         // The opaque class body is independent of the common entity header.
@@ -3919,15 +3921,18 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_legacy_table_style_override(&mut self, value: &LegacyTableStyleOverride) {
-        let flags = value.flags;
+        // AWE (T511): the header-row override is the flag alone (no value
+        // bit) and means "header suppressed". An override that shows the
+        // header (from DXF group 281 = 0) has no binary form: drop the flag
+        // so the table follows its style instead of losing the header row.
+        let mut flags = value.flags;
+        if value.header_suppressed != Some(true) {
+            flags &= !0x0002;
+        }
         self.writer.write_bit_long(flags);
         if flags & 0x0001 != 0 {
             self.writer
                 .write_bit(value.title_suppressed.unwrap_or(false));
-        }
-        if flags & 0x0002 != 0 {
-            self.writer
-                .write_bit(value.header_suppressed.unwrap_or(false));
         }
         if flags & 0x0004 != 0 {
             self.writer
@@ -5724,6 +5729,12 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn sab_from_sat(&self, sat: &crate::entities::acis::SatDocument) -> Vec<u8> {
+        // AWE (T572): a SAT 4.0 body (R2000 drawing) is parsed into the 7.0
+        // record layout with zero edge parameters; written under its 400
+        // header, the reference application could not restore it in R2007+
+        // files (modeling error 75005). Write it as the 7.0 body it is now.
+        let upgraded = sat.upgraded_from_v400();
+        let sat = upgraded.as_ref().unwrap_or(sat);
         let julian = self.document.header.update_date_julian;
         if !sat.header.date.is_empty() || julian <= 0.0 {
             return crate::entities::acis::SabWriter::write(sat);

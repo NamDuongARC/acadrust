@@ -1634,7 +1634,15 @@ mod tests {
         // handle_start_bits is the bit position where handle data begins
         // DwgMergedReader::new expects this position, not the count
         let hsb = writer.handle_start_bits();
-        DwgMergedReader::new(data, dxf, hsb)
+        let mut reader = DwgMergedReader::new(data, dxf, hsb);
+        // AWE (T572): an R2007+ (three-stream) reader finds its string and
+        // handle streams only once given the record's size; the handle stream
+        // starts right after the string-present flag, at `hsb`. Without this
+        // every R2007+ handle read here came back 0.
+        if dxf >= DxfVersion::AC1021 {
+            reader.setup_text_and_handle(hsb);
+        }
+        reader
     }
 
     #[test]

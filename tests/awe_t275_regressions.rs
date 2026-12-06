@@ -173,11 +173,29 @@ fn custom_object_from_2004_is_kept_as_a_proxy_in_2018() {
     let saved = read(write(&document, DxfVersion::AC1032));
     assert_proxy_of_2004_object(&saved, handle, layer);
 
-    // The proxy keeps naming the 2004 format through later saves.
-    for version in [DxfVersion::AC1018, DxfVersion::AC1015, DxfVersion::AC1032] {
+    // The proxy keeps naming the 2004 format through later saves to other
+    // versions.
+    for version in [DxfVersion::AC1015, DxfVersion::AC1032] {
         let again = read(write(&saved, version));
         assert_proxy_of_2004_object(&again, handle, layer);
     }
+    // AWE (T572): saved to that very format (2004) the proxy is the class's
+    // own record again (`native_type_for_proxy`, T318: the reference CAD
+    // application writes such proxies so), the record the 2004 file held.
+    let native = read(write(&saved, DxfVersion::AC1018));
+    let raw = |document: &CadDocument| match document.objects.get(&handle) {
+        Some(ObjectType::Unknown {
+            type_name,
+            raw_dwg_data: Some(raw),
+            raw_dwg_version: Some(DxfVersion::AC1018),
+            ..
+        }) if type_name == CLASS => raw.clone(),
+        other => panic!("expected the 2004 record of {CLASS}, got {other:?}"),
+    };
+    assert_eq!(raw(&native), raw(&document));
+    assert_eq!(root(&native).get(KEY), Some(handle));
+    let again = read(write(&native, DxfVersion::AC1032));
+    assert_proxy_of_2004_object(&again, handle, layer);
 }
 
 #[test]
@@ -330,19 +348,29 @@ fn datatable_without_codec_saves_from_2004_to_2018_as_a_proxy() {
 }
 
 #[test]
-fn datatable_with_string_stream_is_left_out_of_a_2004_save_and_reported() {
+fn datatable_with_string_stream_is_kept_as_a_proxy_in_a_2004_save() {
     let (document, handle) = datatable_without_codec(DxfVersion::AC1032, DwgVersion::AC24);
-    // The 2018 record keeps its column names in the string stream, which a
-    // 2004 record does not have.
-    let report = report(&document, handle, DxfVersion::AC1018);
+    // AWE (T545): the 2018 record keeps its column names in the string
+    // stream; a 2004 proxy carries them inline after the class data, framed
+    // as T293 writes them, so the object is kept.
+    let kept = report(&document, handle, DxfVersion::AC1018);
+    assert_eq!(kept.save, CustomObjectSave::Proxy);
+    let saved = read(write(&document, DxfVersion::AC1018));
+    let Some(ObjectType::ProxyObject(proxy)) = saved.objects.get(&handle) else {
+        panic!(
+            "DATATABLE must be kept as a proxy, got {:?}",
+            saved.objects.get(&handle)
+        );
+    };
+    let class = saved.classes.get_by_name("DATATABLE").expect("class kept");
+    assert_eq!(proxy.class_id, i32::from(class.class_number));
+    assert!(proxy.payload.bit_count > 0);
+    assert_eq!(root(&saved).get(TABLE_KEY), Some(handle));
+    // R13/R14 proxies have no place for the strings: still left out.
     assert_eq!(
-        report.save,
+        report(&document, handle, DxfVersion::AC1014).save,
         CustomObjectSave::Dropped(CustomObjectDropReason::TextStream)
     );
-    assert!(document.has_version_locked_data(DxfVersion::AC1018));
-    let saved = read(write(&document, DxfVersion::AC1018));
-    assert!(!saved.objects.contains_key(&handle));
-    assert_eq!(root(&saved).get(TABLE_KEY), None);
 }
 
 // ── E1a: R13/R14 drawings saved as R2000+ ───────────────────────────

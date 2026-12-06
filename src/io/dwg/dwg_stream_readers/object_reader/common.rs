@@ -196,6 +196,11 @@ pub fn is_entity_type(type_code: i16) -> bool {
 }
 
 /// Returns true if the type code is a table control or entry.
+/// AWE (T575): type code 0x37, between STYLE and LTYPE_CONTROL. The
+/// reference application names records of this type AcDbFontTableRecord
+/// (real R2010+ drawings, E8); this reader keeps them as raw data only.
+pub const OBJ_FONT_TABLE_RECORD: i16 = 0x37;
+
 pub fn is_table_type(type_code: i16) -> bool {
     matches!(type_code, 48..=71)
 }

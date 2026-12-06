@@ -45,9 +45,23 @@ impl<'a> DwgObjectWriter<'a> {
         rapid_rt: bool,
         write_predefined_bit: bool,
     ) {
-        let class_version = if rapid_rt && self.dxf_version == crate::types::DxfVersion::AC1027 {
+        // AWE (T563): the reader raises the stored RAPIDRTRENDERSETTINGS class
+        // version by one for R2013 files only, so the record holds the stored
+        // value plus one when the drawing came from an R2013 file, and the
+        // stored value itself otherwise (other versions, DXF, built in
+        // memory). The reference CAD application stores the same value (2) in
+        // its R2013, R2018 and 2004 copies of a drawing. Undoing the reader's
+        // step by the target version wrote 3 when an R2013 drawing was saved as
+        // 2018 or 2004; that application could not read the object
+        // (`eDwgObjectImproperlyRead`), dropped the WIPEOUTs read after it
+        // (`eWrongObjectType`) and needed RECOVER for the file.
+        let rapid_rt_from_r2013 =
+            self.document.dwg_source_version == Some(crate::types::DxfVersion::AC1027);
+        let class_version = if rapid_rt && rapid_rt_from_r2013 {
             value.class_version - 1
-        } else if !rapid_rt && self.version.r2013_plus(self.dxf_version) {
+        } else if rapid_rt {
+            value.class_version
+        } else if self.version.r2013_plus(self.dxf_version) {
             value.class_version + 1
         } else {
             value.class_version

@@ -202,6 +202,31 @@ impl DxfClassCollection {
         self.name_index.get(&key).map(|&idx| &self.entries[idx])
     }
 
+    /// AWE (T545): the class with both `dxf_name` and `cpp_class_name`
+    /// (case-insensitive), else the class [`get_by_name`](Self::get_by_name)
+    /// finds.
+    ///
+    /// A DWG may list two classes under one DXF name with different C++
+    /// classes (Architectural Desktop drawings do); the name alone then finds
+    /// only the last of them, and an object of the other class written with
+    /// that number becomes an object of the wrong class.
+    pub fn get_by_dxf_and_cpp_name(
+        &self,
+        dxf_name: &str,
+        cpp_class_name: &str,
+    ) -> Option<&DxfClass> {
+        if !cpp_class_name.is_empty() {
+            let exact = self.entries.iter().find(|class| {
+                class.dxf_name.eq_ignore_ascii_case(dxf_name)
+                    && class.cpp_class_name.eq_ignore_ascii_case(cpp_class_name)
+            });
+            if exact.is_some() {
+                return exact;
+            }
+        }
+        self.get_by_name(dxf_name)
+    }
+
     /// The class registered under `dxf_name`, to change its flags.
     pub fn get_mut_by_name(&mut self, dxf_name: &str) -> Option<&mut DxfClass> {
         let index = *self.name_index.get(&dxf_name.to_uppercase())?;

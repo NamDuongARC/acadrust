@@ -74,6 +74,8 @@ impl DwgWriter {
         prepare_table_keys(&mut prepared);
         prepare_active_viewport_elevation(&mut prepared);
         prepare_roundtrip_records(&mut prepared);
+        // AWE (T572): R2007+ viewport (SUN) and material settings on 2004 saves.
+        prepare_pre_r2007_roundtrip(&mut prepared);
         // AWE (T274/R5, R6): roundtrip EED lifted into R2007+ fields.
         crate::io::dwg::roundtrip_eed::prepare_for_save(&mut prepared);
         prepare_book_colors(&mut prepared)?;
@@ -123,6 +125,8 @@ impl DwgWriter {
                 prepare_legacy_document(&mut owned);
                 crate::objects::store_table_style_roundtrip(&mut owned);
                 crate::objects::store_visual_style_roundtrip(&mut owned);
+                // AWE (T572): viewport SUN and material settings on 2004.
+                store_pre_r2007_roundtrip(&mut owned);
             }
             &owned
         } else {
@@ -173,6 +177,8 @@ impl DwgWriter {
         prepare_table_keys(&mut prepared);
         prepare_active_viewport_elevation(&mut prepared);
         prepare_roundtrip_records(&mut prepared);
+        // AWE (T572): R2007+ viewport (SUN) and material settings on 2004 saves.
+        prepare_pre_r2007_roundtrip(&mut prepared);
         prepare_book_colors(&mut prepared)?;
         prepare_pre_r2000_upgrade(&mut prepared);
         write_ac21_impl(&mut output, prepared.as_ref(), document.version, true)
@@ -1075,6 +1081,480 @@ fn prepare_roundtrip_records(document: &mut std::borrow::Cow<'_, CadDocument>) {
     }
 }
 
+/// AWE (T572): R2007+ viewport and material settings across 2004 saves.
+///
+/// The reference CAD application keeps them in `ACAD_XREC_ROUNDTRIP`
+/// XRecords when it saves an R2007+ drawing as 2004, and puts them back when
+/// it saves that file as 2007+ again (observed on its own saves of a drawing
+/// built by `tools/acad-audit/t572/sun-material.lsp` and of real drawings):
+///
+/// - the viewport table's extension dictionary holds groups keyed
+///   `VTR_<lower left x>_<y>_<upper right x>_<y>_<setting>` (three decimals)
+///   for each VPORT record: visual style (340), grid display and major lines
+///   (70), default lighting (280) and its type (70), brightness (141),
+///   contrast (142) and the viewport's SUN (360, the record owns the SUN);
+/// - each MATERIAL's extension dictionary holds a group led by `MATERIAL`:
+///   translucence (148), self-illumination and reflectivity (149 twice),
+///   illumination model (93), channel flags (94), mode (282) and the sources
+///   of the diffuse, specular, reflection, opacity, bump and refraction maps
+///   (72, 77, 171, 175, 179, 273).
+///
+/// Without them AWE's 2004 saves lost the SUN (written, but owned by no
+/// one) and those material settings. A save to 2004 of a drawing read from an
+/// R2007+ DWG writes the records from the document; a 2007+ save of a drawing
+/// read from a pre-R2007 DWG puts their values back on the viewports and
+/// materials and removes them, as that application does.
+///
+/// This is the 2007+ half; [`store_pre_r2007_roundtrip`] writes the records
+/// on the copy a 2004 save already works on.
+fn prepare_pre_r2007_roundtrip(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    if document.version < DxfVersion::AC1021 || !from_pre_r2007_dwg(document) {
+        return;
+    }
+    if viewport_roundtrip_record(document).is_some() {
+        restore_viewport_roundtrip(document.to_mut());
+    }
+    if !material_roundtrip_records(document).is_empty() {
+        restore_material_roundtrip(document.to_mut());
+    }
+}
+
+/// AWE (T572): the 2004 half of [`prepare_pre_r2007_roundtrip`], for a
+/// drawing read from an R2007+ DWG. One read from a pre-R2007 DWG keeps the
+/// records it was read with (its viewports and materials hold only the
+/// pre-R2007 defaults). A drawing made in AWE or read from DXF is saved as
+/// before: it has no SUN, and its viewport and material settings are the
+/// defaults a 2004 file without the records stands for.
+fn store_pre_r2007_roundtrip(document: &mut CadDocument) {
+    let from_r2007_plus = document
+        .dwg_source_version
+        .is_some_and(|source| source >= DxfVersion::AC1021);
+    if document.version != DxfVersion::AC1018 || !from_r2007_plus {
+        return;
+    }
+    store_viewport_roundtrip(document);
+    store_material_roundtrip(document);
+}
+
+fn from_pre_r2007_dwg(document: &CadDocument) -> bool {
+    document
+        .dwg_source_version
+        .is_some_and(|source| source < DxfVersion::AC1021)
+}
+
+const ROUNDTRIP_RECORD: &str = "ACAD_XREC_ROUNDTRIP";
+
+/// `VTR_<lower left>_<upper right>_` of a VPORT record's round-trip keys.
+fn viewport_roundtrip_prefix(vport: &crate::tables::VPort) -> String {
+    format!(
+        "VTR_{:.3}_{:.3}_{:.3}_{:.3}_",
+        vport.lower_left.x, vport.lower_left.y, vport.upper_right.x, vport.upper_right.y
+    )
+}
+
+/// The round-trip XRecord in `owner`'s extension dictionary.
+fn roundtrip_record_of(document: &CadDocument, owner: Handle) -> Option<Handle> {
+    use crate::objects::ObjectType;
+    let dictionary = document.extension_dictionary_handle(owner)?;
+    let Some(ObjectType::Dictionary(dictionary)) = document.objects.get(&dictionary) else {
+        return None;
+    };
+    let record = dictionary.get(ROUNDTRIP_RECORD)?;
+    matches!(document.objects.get(&record), Some(ObjectType::XRecord(_))).then_some(record)
+}
+
+/// The viewport table's round-trip XRecord when it holds `VTR_` groups.
+fn viewport_roundtrip_record(document: &CadDocument) -> Option<Handle> {
+    use crate::objects::ObjectType;
+    let record = roundtrip_record_of(document, document.header.vport_control_handle)?;
+    let Some(ObjectType::XRecord(xrecord)) = document.objects.get(&record) else {
+        return None;
+    };
+    xrecord
+        .entries
+        .iter()
+        .any(|entry| entry.code == 102 && entry.value.as_string().is_some_and(is_viewport_key))
+        .then_some(record)
+}
+
+fn is_viewport_key(key: &str) -> bool {
+    key.starts_with("VTR_")
+}
+
+/// Materials whose round-trip XRecord holds a `MATERIAL` group.
+fn material_roundtrip_records(document: &CadDocument) -> Vec<(Handle, Handle)> {
+    use crate::objects::ObjectType;
+    let mut found: Vec<(Handle, Handle)> = document
+        .objects
+        .iter()
+        .filter(|(_, object)| matches!(object, ObjectType::Material(_)))
+        .filter_map(|(handle, _)| {
+            let record = roundtrip_record_of(document, *handle)?;
+            match document.objects.get(&record) {
+                Some(ObjectType::XRecord(xrecord))
+                    if material_group(&xrecord.entries).is_some() =>
+                {
+                    Some((*handle, record))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    found.sort_by_key(|(handle, _)| handle.value());
+    found
+}
+
+/// The entries of the `MATERIAL` group: from its key to the next 102 key.
+fn material_group(entries: &[crate::objects::XRecordEntry]) -> Option<std::ops::Range<usize>> {
+    let start = entries
+        .iter()
+        .position(|entry| entry.code == 102 && entry.value.as_string() == Some("MATERIAL"))?;
+    let end = entries[start + 1..]
+        .iter()
+        .position(|entry| entry.code == 102)
+        .map_or(entries.len(), |offset| start + 1 + offset);
+    Some(start..end)
+}
+
+/// Replace `record`'s entries; its decoded source bytes no longer apply.
+fn set_roundtrip_entries(
+    document: &mut CadDocument,
+    record: Handle,
+    entries: Vec<crate::objects::XRecordEntry>,
+) {
+    if let Some(crate::objects::ObjectType::XRecord(xrecord)) = document.objects.get_mut(&record) {
+        xrecord.entries = entries;
+        xrecord.entries_complete = true;
+        xrecord.raw_data.clear();
+        xrecord.raw_dwg_data = None;
+        xrecord.object_references.clear();
+        xrecord.synchronize_object_references();
+    }
+}
+
+/// Remove `owner`'s round-trip XRecord from its extension dictionary, and the
+/// dictionary too when `drop_empty_dictionary` and nothing else is left.
+fn remove_roundtrip_record(
+    document: &mut CadDocument,
+    owner: Handle,
+    record: Handle,
+    drop_empty_dictionary: bool,
+) {
+    use crate::objects::ObjectType;
+    document.objects.remove(&record);
+    let Some(dictionary) = document.extension_dictionary_handle(owner) else {
+        return;
+    };
+    let mut now_empty = false;
+    if let Some(ObjectType::Dictionary(entries)) = document.objects.get_mut(&dictionary) {
+        entries.entries.retain(|(_, handle)| *handle != record);
+        entries
+            .hard_owner_entries
+            .retain(|name| !name.eq_ignore_ascii_case(ROUNDTRIP_RECORD));
+        now_empty = entries.entries.is_empty();
+    }
+    if drop_empty_dictionary && now_empty {
+        document.objects.remove(&dictionary);
+        document.xdic_by_handle.remove(&owner);
+        if let Some(ObjectType::Material(material)) = document.objects.get_mut(&owner) {
+            material.xdictionary_handle = None;
+        }
+    }
+}
+
+fn is_sun(document: &CadDocument, handle: Handle) -> bool {
+    matches!(
+        document.objects.get(&handle),
+        Some(crate::objects::ObjectType::ClassObject(object))
+            if matches!(object.data, crate::objects::ClassObjectData::Sun(_))
+    )
+}
+
+fn set_sun_owner(document: &mut CadDocument, sun: Handle, owner: Handle) {
+    if let Some(crate::objects::ObjectType::ClassObject(object)) = document.objects.get_mut(&sun) {
+        object.owner = owner;
+    }
+}
+
+fn store_viewport_roundtrip(document: &mut CadDocument) {
+    use crate::objects::{ObjectType, XRecordEntry, XRecordValue};
+    let control = document.header.vport_control_handle;
+    if control.is_null() || document.vports.iter().next().is_none() {
+        return;
+    }
+    let mut group = Vec::new();
+    let mut suns = Vec::new();
+    for vport in document.vports.iter() {
+        let prefix = viewport_roundtrip_prefix(vport);
+        let mut push = |name: &str, value: XRecordEntry| {
+            group.push(XRecordEntry::string(102, format!("{prefix}{name}")));
+            group.push(value);
+        };
+        let style = vport.visual_style_handle;
+        if !style.is_null()
+            && matches!(
+                document.objects.get(&style),
+                Some(ObjectType::VisualStyle(_))
+            )
+        {
+            push("VISUALSTYLE", XRecordEntry::handle(340, style));
+        }
+        push(
+            "GRIDDISPLAY",
+            XRecordEntry::int16(70, vport.grid_flags.to_bits()),
+        );
+        push("GRIDMAJOR", XRecordEntry::int16(70, vport.grid_major));
+        push(
+            "DEFAULTLIGHTING",
+            XRecordEntry::new(280, XRecordValue::Byte(u8::from(vport.use_default_lights))),
+        );
+        push(
+            "DEFAULTLIGHTINGTYPE",
+            XRecordEntry::int16(70, vport.default_lighting_type),
+        );
+        push("BRIGHTNESS", XRecordEntry::double(141, vport.brightness));
+        push("CONTRAST", XRecordEntry::double(142, vport.contrast));
+        if is_sun(document, vport.sun_handle) {
+            push("SUNID", XRecordEntry::handle(360, vport.sun_handle));
+            suns.push(vport.sun_handle);
+        }
+    }
+    let record = document.ensure_xrecord(control, ROUNDTRIP_RECORD);
+    let mut entries: Vec<XRecordEntry> = match document.objects.get(&record) {
+        Some(ObjectType::XRecord(xrecord)) => xrecord.entries.clone(),
+        _ => return,
+    };
+    // Replace earlier `VTR_` groups, keep anything else.
+    let mut kept = Vec::with_capacity(entries.len() + group.len());
+    let mut iter = std::mem::take(&mut entries).into_iter();
+    while let Some(entry) = iter.next() {
+        if entry.code == 102 && entry.value.as_string().is_some_and(is_viewport_key) {
+            iter.next();
+            continue;
+        }
+        kept.push(entry);
+    }
+    kept.extend(group);
+    set_roundtrip_entries(document, record, kept);
+    for sun in suns {
+        set_sun_owner(document, sun, record);
+    }
+}
+
+fn restore_viewport_roundtrip(document: &mut CadDocument) {
+    use crate::objects::{ObjectType, XRecordValue};
+    let Some(record) = viewport_roundtrip_record(document) else {
+        return;
+    };
+    let entries = match document.objects.get(&record) {
+        Some(ObjectType::XRecord(xrecord)) => xrecord.entries.clone(),
+        _ => return,
+    };
+    let number = |value: &XRecordValue| match value {
+        XRecordValue::Bool(flag) => Some(i32::from(*flag)),
+        other => other.as_i32(),
+    };
+    let mut suns = Vec::new();
+    let styles: Vec<Handle> = entries
+        .iter()
+        .filter_map(|entry| entry.value.as_handle())
+        .filter(|handle| {
+            matches!(
+                document.objects.get(handle),
+                Some(ObjectType::VisualStyle(_))
+            )
+        })
+        .collect();
+    let sun_handles: Vec<Handle> = entries
+        .iter()
+        .filter_map(|entry| entry.value.as_handle())
+        .filter(|handle| is_sun(document, *handle))
+        .collect();
+    for vport in document.vports.iter_mut() {
+        let prefix = viewport_roundtrip_prefix(vport);
+        for pair in entries.windows(2) {
+            if pair[0].code != 102 {
+                continue;
+            }
+            let Some(name) = pair[0]
+                .value
+                .as_string()
+                .and_then(|key| key.strip_prefix(prefix.as_str()))
+            else {
+                continue;
+            };
+            let value = &pair[1].value;
+            match name {
+                "VISUALSTYLE" => {
+                    if let Some(style) = value.as_handle().filter(|style| styles.contains(style)) {
+                        vport.visual_style_handle = style;
+                    }
+                }
+                "GRIDDISPLAY" => {
+                    if let Some(bits) = number(value) {
+                        vport.grid_flags = crate::entities::GridFlags::from_bits(bits as i16);
+                    }
+                }
+                "GRIDMAJOR" => {
+                    if let Some(major) = number(value) {
+                        vport.grid_major = major as i16;
+                    }
+                }
+                "DEFAULTLIGHTING" => {
+                    if let Some(flag) = number(value) {
+                        vport.use_default_lights = flag != 0;
+                    }
+                }
+                "DEFAULTLIGHTINGTYPE" => {
+                    if let Some(kind) = number(value) {
+                        vport.default_lighting_type = kind as i16;
+                    }
+                }
+                "BRIGHTNESS" => {
+                    if let Some(brightness) = value.as_double() {
+                        vport.brightness = brightness;
+                    }
+                }
+                "CONTRAST" => {
+                    if let Some(contrast) = value.as_double() {
+                        vport.contrast = contrast;
+                    }
+                }
+                "SUNID" => {
+                    if let Some(sun) = value.as_handle().filter(|sun| sun_handles.contains(sun)) {
+                        vport.sun_handle = sun;
+                        suns.push((sun, vport.handle));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (sun, vport) in suns {
+        set_sun_owner(document, sun, vport);
+    }
+    // The R2007+ fields hold the values now; other groups stay.
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut iter = entries.into_iter();
+    while let Some(entry) = iter.next() {
+        if entry.code == 102 && entry.value.as_string().is_some_and(is_viewport_key) {
+            iter.next();
+            continue;
+        }
+        kept.push(entry);
+    }
+    let control = document.header.vport_control_handle;
+    if kept.is_empty() {
+        // The reference application keeps the (now empty) dictionary.
+        remove_roundtrip_record(document, control, record, false);
+    } else {
+        set_roundtrip_entries(document, record, kept);
+    }
+}
+
+fn store_material_roundtrip(document: &mut CadDocument) {
+    use crate::objects::{ObjectType, XRecordEntry, XRecordValue};
+    if document.classes.get_by_name("MATERIAL").is_none() {
+        return;
+    }
+    let mut materials: Vec<(Handle, Vec<XRecordEntry>)> = document
+        .objects
+        .iter()
+        .filter_map(|(handle, object)| match object {
+            ObjectType::Material(material) => Some((
+                *handle,
+                vec![
+                    XRecordEntry::string(102, "MATERIAL"),
+                    XRecordEntry::double(148, material.translucence),
+                    XRecordEntry::double(149, material.self_illumination),
+                    XRecordEntry::double(149, material.reflectivity),
+                    XRecordEntry::int32(93, material.illumination_model),
+                    XRecordEntry::int32(94, material.channel_flags),
+                    XRecordEntry::new(282, XRecordValue::Byte(material.mode as u8)),
+                    XRecordEntry::int16(72, i16::from(material.diffuse_map.source)),
+                    XRecordEntry::int16(77, i16::from(material.specular_map.source)),
+                    XRecordEntry::int16(171, i16::from(material.reflection_map.source)),
+                    XRecordEntry::int16(175, i16::from(material.opacity_map.source)),
+                    XRecordEntry::int16(179, i16::from(material.bump_map.source)),
+                    XRecordEntry::int16(273, i16::from(material.refraction_map.source)),
+                ],
+            )),
+            _ => None,
+        })
+        .collect();
+    // Records are created in handle order so the output is deterministic.
+    materials.sort_by_key(|(handle, _)| handle.value());
+    for (material, group) in materials {
+        let record = document.ensure_xrecord(material, ROUNDTRIP_RECORD);
+        let dictionary = document.extension_dictionary_handle(material);
+        if let Some(ObjectType::Material(value)) = document.objects.get_mut(&material) {
+            if value.xdictionary_handle.is_none() {
+                value.xdictionary_handle = dictionary;
+            }
+        }
+        let mut entries = match document.objects.get(&record) {
+            Some(ObjectType::XRecord(xrecord)) => xrecord.entries.clone(),
+            _ => continue,
+        };
+        if let Some(range) = material_group(&entries) {
+            entries.drain(range);
+        }
+        entries.extend(group);
+        set_roundtrip_entries(document, record, entries);
+    }
+}
+
+fn restore_material_roundtrip(document: &mut CadDocument) {
+    use crate::objects::ObjectType;
+    for (material, record) in material_roundtrip_records(document) {
+        let mut entries = match document.objects.get(&record) {
+            Some(ObjectType::XRecord(xrecord)) => xrecord.entries.clone(),
+            _ => continue,
+        };
+        let Some(range) = material_group(&entries) else {
+            continue;
+        };
+        let group: Vec<_> = entries.drain(range).skip(1).collect();
+        if let Some(ObjectType::Material(value)) = document.objects.get_mut(&material) {
+            let mut self_illumination_read = false;
+            for entry in &group {
+                let number = entry.value.as_double();
+                let integer = entry.value.as_i32();
+                match entry.code {
+                    148 => value.translucence = number.unwrap_or(value.translucence),
+                    149 if !self_illumination_read => {
+                        value.self_illumination = number.unwrap_or(value.self_illumination);
+                        self_illumination_read = true;
+                    }
+                    149 => value.reflectivity = number.unwrap_or(value.reflectivity),
+                    93 => value.illumination_model = integer.unwrap_or(value.illumination_model),
+                    94 => value.channel_flags = integer.unwrap_or(value.channel_flags),
+                    282 => value.mode = integer.unwrap_or(value.mode),
+                    code => {
+                        let map = match code {
+                            72 => &mut value.diffuse_map,
+                            77 => &mut value.specular_map,
+                            171 => &mut value.reflection_map,
+                            175 => &mut value.opacity_map,
+                            179 => &mut value.bump_map,
+                            273 => &mut value.refraction_map,
+                            _ => continue,
+                        };
+                        if let Some(source) = integer.and_then(|source| u8::try_from(source).ok()) {
+                            map.source = source;
+                        }
+                    }
+                }
+            }
+        }
+        if entries.is_empty() {
+            remove_roundtrip_record(document, material, record, true);
+        } else {
+            set_roundtrip_entries(document, record, entries);
+        }
+    }
+}
+
 /// The DXF class name an entity is declared under in the CLASSES section.
 fn entity_class_name(entity: &crate::entities::EntityType) -> &str {
     match entity {
@@ -1309,8 +1789,16 @@ fn prepare_legacy_document(document: &mut CadDocument) {
     // in the pre-R2010 record layout. Older saves drop the dictionary and the
     // style object it holds.
     use crate::objects::ObjectType;
-    let keep_mleader_style = document.version >= DxfVersion::AC1018
+    // AWE (T545): a save back to the version the drawing was read from keeps
+    // what that file held. CAD hosts that know table and multileader styles
+    // write them into the R2000 files they save (class entries TABLESTYLE and
+    // MLEADERSTYLE, dictionaries in the named-object dictionary); dropping
+    // them lost every table and multileader style of 9 of 587 real R2000
+    // drawings on a plain same-version save.
+    let same_version = document.dwg_source_version == Some(document.version);
+    let keep_mleader_style = (document.version >= DxfVersion::AC1018 || same_version)
         && document.classes.get_by_name("MLEADERSTYLE").is_some();
+    let keep_table_style = same_version && document.classes.get_by_name("TABLESTYLE").is_some();
     let root_handle = document.header.named_objects_dict_handle;
     let mut obsolete = Vec::new();
     if let Some(ObjectType::Dictionary(root)) = document.objects.get_mut(&root_handle) {
@@ -1318,7 +1806,9 @@ fn prepare_legacy_document(document: &mut CadDocument) {
             let remove = (name == "ACAD_MLEADERSTYLE"
                 && document.version < DxfVersion::AC1021
                 && !keep_mleader_style)
-                || (name == "ACAD_TABLESTYLE" && document.version < DxfVersion::AC1018);
+                || (name == "ACAD_TABLESTYLE"
+                    && document.version < DxfVersion::AC1018
+                    && !keep_table_style);
             if remove {
                 obsolete.push(*handle);
             }
@@ -2974,6 +3464,61 @@ mod tests {
         assert_ne!(edited.raw_records[&handle.value()].1.data, original);
         assert_eq!(edited.objects[&handle], source.objects[&handle]);
     }
+
+    /// AWE (T566): the reader keeps an as-read image only of the objects the
+    /// writer compares (dynamic block, associative, DGN line style), not of
+    /// every object, and the image still tells an edit apart.
+    #[test]
+    fn original_objects_hold_only_the_compared_kinds() {
+        use crate::objects::{
+            DynamicBlockData, DynamicBlockObject, ObjectType, SolidHistoryOperation,
+            SolidHistorySweep, XRecord,
+        };
+        use crate::{types::Vector3, DwgReader};
+        use std::io::Cursor;
+        let mut doc = CadDocument::new();
+        let mut history = DynamicBlockObject::new("ACSH_EXTRUSION_CLASS", "AcDbShExtrusion");
+        history.handle = doc.allocate_handle();
+        let handle = history.handle;
+        history.data = DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::Extrusion(
+            SolidHistorySweep {
+                direction: Vector3::UNIT_Z,
+                ..Default::default()
+            },
+        ));
+        doc.objects.insert(handle, ObjectType::DynamicBlock(history));
+        let mut record = XRecord::named("T566");
+        record.handle = doc.allocate_handle();
+        record.owner = doc.header.named_objects_dict_handle;
+        doc.objects.insert(record.handle, ObjectType::XRecord(record));
+        let mut source =
+            DwgReader::from_stream(Cursor::new(DwgWriter::write_to_vec(&doc).unwrap()))
+                .read()
+                .unwrap();
+        assert!(source.objects.len() > 2, "the drawing has its standard objects too");
+        assert_eq!(
+            source.original_objects.keys().copied().collect::<Vec<_>>(),
+            vec![handle],
+            "only the history node is kept"
+        );
+        assert!(source.original_objects[&handle].describes(&source.objects[&handle]));
+        let ObjectType::DynamicBlock(history) = source.objects.get_mut(&handle).unwrap() else {
+            panic!("History missing")
+        };
+        let DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::Extrusion(history)) =
+            &mut history.data
+        else {
+            panic!("Extrusion missing")
+        };
+        history.direction = Vector3::new(0.0, 0.0, 3.0);
+        assert!(!source.original_objects[&handle].describes(&source.objects[&handle]));
+        let other = *source
+            .objects
+            .keys()
+            .find(|other| **other != handle)
+            .unwrap();
+        assert!(!source.original_objects[&handle].describes(&source.objects[&other]));
+    }
     /// AWE (T292): an LSDEFINITION whose record holds more than the model
     /// reads (here: 64 bits after the modeled fields) keeps its source bytes
     /// on a save to the same version, and an edit is still written.
@@ -3882,7 +4427,14 @@ mod tests {
             })
             .collect();
         assert_eq!(solids.len(), 1, "should have exactly one Solid3D");
-        assert!(solids[0].acis_data.is_binary, "R2004 stores version-2 SAB");
+        // AWE (T277): a body that did not come from this library (here a
+        // `Reference ASM` SAT file) stays encrypted SAT text (modeler version
+        // 1) in R2004; only library-built bodies take the SAB path there.
+        assert!(
+            !solids[0].acis_data.is_binary,
+            "R2004 keeps a foreign body as SAT text"
+        );
+        assert!(solids[0].acis_data.sat_data.contains("plane-surface"));
         assert_eq!(solids[0].acis_data.parse().unwrap().bodies().len(), 1);
     }
 

@@ -1241,6 +1241,8 @@ impl<'a> DwgObjectWriter<'a> {
         };
         let mut shape_numbers = Vec::with_capacity(ltype.elements.len());
         let mut shape_flags = Vec::with_capacity(ltype.elements.len());
+        // AWE (T545): text elements whose text is empty, pointed at a NUL below.
+        let mut empty_texts = Vec::new();
 
         for seg in &ltype.elements {
             let c = seg.complex.as_ref();
@@ -1283,9 +1285,24 @@ impl<'a> DwgObjectWriter<'a> {
                     } else {
                         shape_number = 0;
                     }
+                } else if cx.is_text() {
+                    empty_texts.push(shape_numbers.len());
                 }
             }
             shape_numbers.push(shape_number);
+        }
+        // AWE (T545): an empty text element must point at a NUL of the text
+        // area, not at offset 0 where the first text of the linetype starts:
+        // reopened, it showed that text (5 of 587 real R2010/R2013 drawings had
+        // a complex linetype with an empty second text element that read back
+        // as the first one's text). The terminator of the last string, or the
+        // zeroed area itself, is such a NUL.
+        if !empty_texts.is_empty() {
+            let terminator_len = if unicode_text { 2 } else { 1 };
+            let nul = text_cursor.saturating_sub(terminator_len) as i16;
+            for index in empty_texts {
+                shape_numbers[index] = nul;
+            }
         }
 
         for ((seg, shape_number), flags) in
@@ -2231,12 +2248,14 @@ impl<'a> DwgObjectWriter<'a> {
             self.next_handle = None;
 
             // AWE (T276): unlisted entities owned by this record, outside its
-            // entity list and (pre-R2004) outside its prev/next chain. An xref
-            // record writes no contents, as above.
+            // entity list and (pre-R2004) outside its prev/next chain.
+            // AWE (T565): an xref record too. Its members (resolved xref
+            // geometry) are still never written, but an entity the source
+            // holds with the xref record as owner and in no list is written
+            // back as it was read: the reference application ignores it, and
+            // dropping it lost data (T549 w0048, 7 TEXT).
             if let Some(unlisted) = unlisted_by_owner.remove(&br.handle.value()) {
-                if !is_xref {
-                    self.write_unlisted_entities(&unlisted);
-                }
+                self.write_unlisted_entities(&unlisted);
             }
 
             self.write_block_end(br);

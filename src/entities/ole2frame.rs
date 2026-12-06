@@ -212,7 +212,15 @@ impl Ole2Frame {
     }
 
     pub fn encoded_payload(&self) -> Vec<u8> {
-        let mut output = match &self.envelope {
+        let mut output = self.envelope_bytes();
+        output.extend_from_slice(&self.storage.encode());
+        output
+    }
+
+    /// The DWG wrapper that [`Ole2Frame::encoded_payload`] writes before the storage.
+    /// AWE (T566): split out so the picture can be found without encoding the storage.
+    pub(crate) fn envelope_bytes(&self) -> Vec<u8> {
+        match &self.envelope {
             OleFrameEnvelope::None => Vec::new(),
             OleFrameEnvelope::Legacy { records } => {
                 crate::compound_file::BinaryRecord::join(records)
@@ -247,9 +255,7 @@ impl Ole2Frame {
                 ));
                 bytes
             }
-        };
-        output.extend_from_slice(&self.storage.encode());
-        output
+        }
     }
 }
 

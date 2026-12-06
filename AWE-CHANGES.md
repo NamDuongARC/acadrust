@@ -15,7 +15,7 @@ code outside `third_party/acadrust/` is a separate "Larger Work" and is not
 covered by that obligation.
 
 Each fix carries an `AWE (T20/<id>)`, `AWE (T43/<id>)`, `AWE (T72/<id>)`, `AWE (T126/<id>)`, `AWE (T140/<id>)`, `AWE (T213/<id>)` or `AWE (T275/<id>)` comment where its
-Each fix carries an `AWE (T20/<id>)`, `AWE (T43/<id>)`, `AWE (T72/<id>)`, `AWE (T126/<id>)`, `AWE (T140/<id>)`, `AWE (T213/<id>)`, `AWE (T276)`, `AWE (T292)`, `AWE (T292b)`, `AWE (T319)`, `AWE (T483)` or `AWE (T499)` comment where its
+Each fix carries an `AWE (T20/<id>)`, `AWE (T43/<id>)`, `AWE (T72/<id>)`, `AWE (T126/<id>)`, `AWE (T140/<id>)`, `AWE (T213/<id>)`, `AWE (T276)`, `AWE (T292)`, `AWE (T292b)`, `AWE (T319)`, `AWE (T483)`, `AWE (T499)`, `AWE (T511)`, `AWE (T545)`, `AWE (T552/<id>)` or `AWE (T566)` comment where its
 logic changed (`grep -rn "AWE (T" third_party/acadrust` lists them); pure
 plumbing such as an added argument at a call site is not commented. The
 complete diff is `git diff <baseline commit> -- third_party/acadrust`. The
@@ -424,3 +424,183 @@ Found by timing the save of drawings with 1000 to 4000 tables
 | `src/io/dwg/dwg_writer.rs` | `prepare_database_references` no longer counts an empty `Table::block_name` as a mismatch with its block record when `block_record_handle` resolves to a complete record (a `*T` record without the anonymous flag is still repaired). | The DWG reader never fills `block_name`, so every table of a drawing read from DWG was "repaired" on every save: the document was copied, each block record cloned and replaced, and each table lost its verbatim source record and was re-encoded. 0.1 to 0.6 s per save at 2000 to 4000 tables, and tables were not replayed byte for byte on a same-version save. The table writer takes the block from the handle first, so the bytes of a re-encoded table do not change. |
 | `src/io/dwg/dwg_writer.rs` | `prepare_database_references` resolves the block record of each `ACAD_TABLE` through a handle map built once (on the first table) instead of scanning the block table per table. The first record with a given handle still wins, and the lookup by block name is unchanged. | With one `*T` block per table the scan was quadratic: about 0.1 to 0.35 s of a save at 2000 tables on a drawing read from a file. |
 
+## T511 changes (pre-R2010 table-wide override: header-row flag)
+
+Comments carry `AWE (T511)`. See `docs/qa/table-roundtrip-t489.md` (section
+T511) in the AWE CAD repository. Written from black-box observation of DWG 2004
+and 2007 files the reference CAD application saved from drawings built by a
+public script (`tools/acad-compare/t511/build-flags.lsp`: one table with only the
+title row turned off, one with only the header row turned off, one with both,
+tables with a table break), from the bit positions this reader reached on them,
+and from the DXF the same application wrote for those drawings (group 93 flags,
+groups 280/281); no CAD vendor code or documentation was used.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/dwg_stream_readers/object_reader/entities.rs` | `read_legacy_table_style_override`: flag `0x0002` (header row suppressed) reads no value bit; it sets `header_suppressed = Some(true)`. Flag `0x0001` still reads one bit (title suppressed). | With only `0x0002` set the record holds 14 bits after the cells (override bit, flags, three border-override bits); with `0x0001` 15 (one value bit); with `0x0003` also 15. The reader took a bit for `0x0002`, so the three border-override bits shifted and the record ran past its end (`Truncated DWG stream`). Every such ACAD_TABLE failed: a strict read of the file stopped (`Invalid record at handle …, type_code=-16`), a recover read dropped the table. The reference application writes `0x0003` on every table-break fragment after the first, so any table with a break saved to 2004/2007 hit this. |
+| `src/io/dwg/dwg_stream_writers/object_writer/entities.rs` | `write_legacy_table_style_override` writes no value bit for `0x0002`, and drops that flag unless `header_suppressed == Some(true)`. | Same layout on write (the old writer's extra bit made the record unreadable to strict readers). An override that shows the header row (DXF group 281 = 0) has no binary form; dropping the flag leaves the table following its style instead of hiding the row. |
+
+## T529 changes (DXF group 1 of a multiline attribute)
+
+Comments carry `AWE (T529)`. See `docs/qa/checklist/status.toml`
+(`INSERT.from-file-save-audit`) in the AWE CAD repository. Written from the DXF
+the reference CAD application saved for a drawing with multiline attributes
+(`tests/fixtures/acad/blocks/blocks-ac1032.dxf`: group 1 of the multiline ATTDEF
+and ATTRIB is empty, the value is in the embedded MTEXT); no CAD vendor code or
+documentation was used.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dxf/writer/section_writer.rs` | `write_attribute_text_value` writes the attribute's own single-line value (ATTDEF `default_value`, ATTRIB `value`) as group 1, also for a multiline attribute; it no longer substitutes the embedded MTEXT value. The two callers pass only the value. | The writer put the MTEXT value in group 1, so a caller could not write the empty group 1 the reference application writes for multiline attributes (AWE empties the single-line value of re-encoded multiline attributes before a 2018+ save). The DXF reader still takes a non-empty embedded MTEXT value as the attribute value, so nothing is lost on read. |
+
+## T545 changes (round-trip of 587 real drawings: AEC classes, R2000 styles, visual-style round-trip record, R2007+ strings in 2000/2004 proxies, empty linetype text)
+
+Comments carry `AWE (T545)`. See `docs/qa/work-roundtrip-t545.md` in the AWE
+CAD repository. Found by opening, saving (same version, 2018, 2004) and
+reopening copies of 587 real drawings with AWE and comparing the records by
+handle; the record layouts come from those files and from the public DWG/DXF
+structure (proxy framing: T293). No CAD vendor code or documentation was used,
+and no customer drawing is in the tests.
+
+| File | Change | Why |
+|---|---|---|
+| `src/classes/mod.rs` | New `DxfClassCollection::get_by_dxf_and_cpp_name`: the class with both names (case-insensitive), else the class `get_by_name` finds. | Architectural Desktop drawings list two classes under one DXF name with different C++ classes. The name index keeps only the last of them. |
+| `src/io/dwg/dwg_stream_writers/object_writer/common.rs`, `native_architecture.rs`, `entities.rs`, `raw_proxy.rs`, `objects.rs` | AEC objects and entities are written with the number of the class that has their DXF **and** C++ name (`class_type_code_of`); the proxy written for an AEC object on another version names that class too (`write_raw_object_as_proxy` takes the C++ name); `proxy_class_id` keeps a proxy's class number while it still names a class of the proxy's DXF name, and only then falls back to the name lookup. | 25 of 587 real drawings: on a same-version save every AEC object of the first of two same-named classes was written with the second class's number, so it reopened as an object of the other C++ class (`AecDbDispRepBdgElevLinePlan` became `AecDbDispRepBdgSectionLinePlan`). Pre-R2013 targets that change version still rebuild the class table by DXF name and keep one of the two classes. |
+| `src/io/dwg/dwg_writer.rs` | `prepare_legacy_document` keeps `ACAD_TABLESTYLE` (with a `TABLESTYLE` class) and `ACAD_MLEADERSTYLE` (with an `MLEADERSTYLE` class) on a save to the version the drawing was read from, also R2000. A down-conversion still removes them as before. | CAD hosts that know these styles write them into the R2000 files they save. The writer removed both dictionaries and their styles from every R2000 save: 9 of 587 real R2000 drawings lost all table and multileader styles on a plain same-version save. The style writers have one pre-R2010 layout, the one the reader read these records with. |
+| `src/objects/stub_objects.rs` | `store_visual_style_roundtrip` leaves a visual style's `ACAD_XREC_ROUNDTRIP` record as it is when the record already holds every key/value pair it would write (the style was not edited), and the flags `RTVSPropertyOp58`–`62` (ids after the 58 properties) keep the value the record holds instead of 1. | 179 of 587 real R2004/R2007 drawings had their visual-style round-trip records rebuilt on every same-version save: groups reordered and those flags turned from 0 to 1. An edited style is still written from the model. |
+| `src/io/dwg/raw_proxy.rs` | `custom_object_save`: a custom object whose R2007+ record has string-stream data is kept as a proxy on an R2000/R2004 target (the strings follow the class data, framed with their size and a set bit as `write_proxy_object_fields` writes since T293); it is still left out (`TextStream`) for R13/R14 targets. | 22 real AEC drawings lost about 300 AEC objects each, and 6 drawings their DATATABLE/DATALINK/TABLECONTENT objects, when saved as 2004. |
+| `src/io/dwg/dwg_stream_writers/object_writer/mod.rs` | `write_line_type`: a text element whose text is empty points at a NUL of the text area (the terminator of the last string written, or the zeroed area), not at offset 0. | Offset 0 is where the linetype's first text starts, so the empty element reopened with that text: 5 of 587 real R2010/R2013 drawings have a complex linetype whose second text element is empty, and every save gave it the first element's text. |
+| `tests/awe_t275_regressions.rs` | `datatable_with_string_stream_is_kept_as_a_proxy_in_a_2004_save` replaces the test that expected the DATATABLE to be left out; an R14 target still leaves it out. | Behaviour changed above. |
+
+## T552 changes (DWG 2004 visual styles with ACAD extended data)
+
+Comments carry `AWE (T552/E1-VS)`. See `docs/qa/work-audit-t549.md` §4.1 in
+the AWE CAD repository. Found by the reference CAD application refusing AWE's
+2004 saves of 5 of 88 real drawings; the order of the extended data comes from
+files that application saved as 2004 itself (and the fixture files of this
+repository), not from any vendor code or documentation. No customer drawing is
+in the tests.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/dwg_stream_writers/object_writer/common.rs` | New `ensure_saved_by_object_version`, applied in the common object header for the VISUALSTYLE class on pre-R2010 targets (the R2010+ side still strips the marker, T43/M6): the ACAD values of the style (decoded record, else its verbatim block decoded in the source encoding) keep their order; a `AcDbSavedByObjectVersion` marker already there keeps its place and the 1070 version after it, a missing one is appended with version 0, and extra markers are removed. | `write_visual_style` passed the marker as an extra block that was merged as a modelled record: the merge replaced the first string of the ACAD values with the marker. A style with `AcRTDxfName`/`VISUALSTYLE` pairs (as the reference application writes them, with the marker last) became `AcDbSavedByObjectVersion`, `VISUALSTYLE`, …, and the version no longer followed the marker. The reference application could not read such a style and refused the whole file, on a same-version 2004 save as on a down-save to 2004. |
+| `src/io/dwg/dwg_stream_writers/object_writer/objects.rs` | `write_visual_style` no longer builds the marker itself; it writes the common header with `write_common_non_entity_data`. | The marker comes from the change above. |
+
+## T554 changes (Save As warns about data loss only when data is lost)
+
+Comments carry `AWE (T554)`. See `docs/qa/work-roundtrip-t545.md` (section
+T554) in the AWE CAD repository. Read-only addition; reader and writer are
+unchanged.
+
+| File | Change | Why |
+|---|---|---|
+| `src/document.rs` | New `CadDocument::version_locked_eed(target)`: the EED blocks of objects and table records (kept by handle) that a save to `target` leaves out, i.e. blocks that did not decode into a record when the save crosses the string encoding family (pre-R2007 code page vs R2007+ UTF-16), as `(handle, APPID name)`. | `has_version_locked_data` reports every drawing with object EED, although the writer re-encodes the decoded records across versions; AWE asked users to confirm data loss on 763 of 777 version-changing saves of real drawings where nothing was lost. The by-handle EED store is crate-private, so the host could not tell the blocks that really get lost. |
+
+## T563 changes (DWG saves across versions: Visual LISP data objects, RapidRT render settings)
+
+Comments carry `AWE (T563)`. See `docs/qa/work-audit-t549.md` (section T563) in
+the AWE CAD repository. Found by the reference CAD application refusing AWE's
+2004 saves of three real 2007 drawings and the 2018/2004 saves of a real 2013
+drawing (AUDIT/RECOVER in that application, then bisecting the drawing until
+one object class was left), and confirmed on drawings built by a public script
+(`tools/acad-audit/t563/vlo-field.lsp`) and in memory. The record layouts come
+from files that application saved itself; no CAD vendor code or documentation
+was used, and no customer drawing is in the tests.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/raw_proxy.rs` | New `CustomObjectSave::Native`; `custom_object_save` takes `native` and returns it for an object of an unknown class (not AEC) whose record comes from an R2007+ file, is saved as 2004 and has no string-stream data. `custom_object_saves` allows it for `ObjectType::Unknown` only. | The reference application knows the `VLO-VL` class (Visual LISP data that `vlax-ldata-put` attaches to entities) and reads a proxy of it with that class's own reader. An R2007 body in a 2004 file failed (`eOutOfRange`, zombie object) and the FIELD (`AcObjProp`) and TABLECONTENT records read after it failed with `eWrongObjectType`: 3 of 88 real drawings needed RECOVER after a 2004 save. Its own 2004 save writes the object under its class, with the class data bits of the 2007 record minus the trailing string-stream flag. |
+| `src/io/dwg/dwg_stream_writers/object_writer/raw_proxy.rs`, `objects.rs` | `write_raw_object_as_proxy` (and `raw_proxy_writable`) take `native`; for `Native` they write the common header with the class's type code, the class data bits as filed and the handle references, instead of a proxy. The payload and reference writers of `write_proxy_object_fields` are split out (`write_payload_bits`, `write_proxy_references`) and shared. AEC objects pass `native = false` and keep the T545 proxy. | Same as above. A 2004 record has no string stream, so only records without string data are written this way; others stay proxies. 2004 to R2007+ saves keep the proxy too (the reference application reads those). |
+| `src/io/dwg/dwg_stream_writers/object_writer/class_object.rs` | `write_render_settings_data`: the RAPIDRTRENDERSETTINGS class version written is the record's value minus one when the drawing was read from an R2013 DWG, and the value itself otherwise, whatever the target. | The reader adds one to the stored value for R2013 files only; the writer took it back only when the target was R2013. An R2013 drawing saved as 2018 or 2004 stored 3 where the reference application stores 2 in all three versions: it could not read the object (`eDwgObjectImproperlyRead`), dropped the WIPEOUTs read after it (`eWrongObjectType`) and needed RECOVER. A drawing read from 2018 and saved as 2013 stored 1. |
+| `src/io/dwg/dwg_stream_writers/object_writer/objects.rs` | `write_proxy_object_fields`: a proxy of the document read from a pre-R2007 DWG whose class data is in an R2007+ format (data format 27 or later), with no separate string bits, is split again on an R2007+ target (`split_inline_proxy_strings`): when its body ends with the inline framing (string bits, their size in one to three 16-bit words, a set bit), the string bits go to the string stream and the size and flag are dropped. | A real R2000 drawing that a newer release had saved holds its section and detail view styles as such proxies (the inline part decodes exactly into the styles' strings). Written unchanged into a 2018 file, the reference application looked for the strings in the string stream, made the four styles zombies and reported both style dictionaries (`eNotThatKindOfClass`). 2004 targets keep the inline form, which that application reads. |
+| `src/io/dxf/writer/section_writer.rs` | `write_classes` writes each class (DXF and C++ name) once and leaves out class records named LWPOLYLINE, HATCH, XRECORD or LONG_TRANSACTION. Two classes sharing a DXF name with different C++ classes are both kept. | A real 2004 drawing has 643 class records for 299 names (those four built-in names 86 to 87 times each). The DWG writer keeps the table as read, since DWG classes are positional; the DXF writer copied all 643 records, where the reference application writes 294 for the same drawing. |
+| `src/io/dwg/dwg_stream_writers/object_writer/objects.rs` | `is_writable_object`: MATERIAL objects are written from R2004 on (before: R2007+ or the source version), in the pre-R2007 layout `write_material` and the reader already share. | The `ACAD_MATERIAL` dictionary of a 2007+ drawing saved as 2004 was written empty while the material records stayed in the file unreferenced; the reference application dropped them with their extension dictionaries (`FBXASSET`, 19 of 88 real drawings) and made new default materials under new handles. Its own 2004 save keeps them. The R2007+ material fields (translucence, self-illumination, ...) are still not carried in a round-trip record, as that application does. |
+
+## T565 changes (DWG read: block entity lists as the reference application sees them)
+
+Comments carry `AWE (T565)`. See `docs/qa/work-audit-t549.md` (section T565)
+in the AWE CAD repository. Found on real drawings of the T549 sample by
+comparing the reference CAD application's entity counts with the block
+record lists the reader decodes (observed behaviour only; no vendor code or
+documentation). No customer drawing is in the tests. The reader changes need
+no writer change for E3 (the writer already writes unlisted entities, T276);
+w0048 also needs the last row.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/dwg_document_builder.rs` | **E3.** New `owned_list_before_dangling`: pass 1 keeps, from an R2004+ block record's owned-entity list, only the entries before the first non-null handle the object map does not hold. Those form the record's source list (`block_entity_handles`) and the binary owner map; the entities after the break, whose owner is that record, become unlisted records (kept, in no list). A handle the map holds but the reader could not decode does not end the list. | AC1018 drawing w0085: the `*Model_Space` list names 2 607 entities, then 5 handles that are in no object map, then 1 637 more entities. The reference application counts exactly 2 607 in model space; AWE drew all 4 244, and its save listed them all, so the application showed 1 637 extra entities. Of the 88 sample drawings only this one has such a list. |
+| `src/io/dwg/dwg_document_builder.rs` | New `r2004_entity_list_is_complete`: an xref block record (R2004+, and R13-R2000 where it stores no chain) counts as a complete, empty list, so an entity whose owner handle names the xref record is unlisted instead of a member. | AC1032 drawing w0048: 7 TEXT have an xref record as owner and no list names them; the reference application does not count them. AWE made them members of the xref record, whose contents the writer never writes, so every save dropped them. As unlisted records they are no longer drawn as part of the xref. Keeping them on save also needs the writer change below. |
+| `src/io/dwg/dwg_document_builder.rs` (tests) | `owned_list_ends_at_the_first_handle_missing_from_the_object_map`, `entities_after_a_dangling_list_entry_are_unlisted_and_kept`, `entity_owned_by_an_xref_record_is_unlisted_not_a_member`. | Unit tests for the above. |
+| `src/io/dwg/dwg_stream_writers/object_writer/mod.rs` | `write_block_entities` writes the unlisted entities of an xref block record (after its BLOCK marker, unlinked, outside the list), as for any other record. Members of an xref record (resolved xref geometry, upstream issue #268) are still never written. | w0048 above: with the reader change alone the 7 TEXT were still dropped on every save. Test: `crates/awe-dwg/tests/it/block_lists_t565.rs` `entity_owned_by_an_xref_record_is_unlisted_and_kept`. |
+
+## T566 changes (faster DWG reading, less memory)
+
+Comments carry `AWE (T566)`. See `docs/qa/work-perf-t546.md` (section T566)
+in the AWE CAD repository. Same documents are read and saved; only the time
+and memory to read them change. Found by profiling the reader on real
+drawings (a 2013 drawing with 271 000 DGN line-style objects spent half of its
+read cloning and rehashing 2 KB `ObjectType` values).
+
+| File | Change | Why |
+|---|---|---|
+| `src/document.rs` | `original_objects` holds a new crate-private `OriginalObject` (boxed dynamic-block, associative or DGN line-style object) instead of a whole `ObjectType`; `OriginalObject::describes` compares it with the current object. | Only these kinds are compared on write. Every `ObjectType` is 2 KB inline (its largest variant), so the old map cost ~1 GB and a third of the read on that drawing. |
+| `src/io/dwg/dwg_document_builder.rs` | (1) `original_objects` keeps only the kinds above, collected into a map sized once. (2) The object table is reserved once for every non-entity record before pass 2. (3) Object EED is decoded in parallel (`filter_map_slice`) into a map sized once; the owners are chosen exactly as before. | (1) see above. (2) Growing it batch by batch rehashed the 2 KB values several times (a quarter of the read). (3) 210 000 objects with EED were decoded one by one into a growing map. |
+| `src/io/dwg/dwg_stream_writers/object_writer/objects.rs` | `write_object` compares through `OriginalObject::describes`. | Follows the type change; same rule (source record re-emitted only while the object equals its image and the extension dictionary is unchanged). |
+| `src/entities/ole2frame.rs` | `encoded_payload` is split: new crate-private `envelope_bytes` (the DWG wrapper before the storage). | Lets the picture be found without encoding the storage. |
+| `src/entities/ole_presentation.rs` | `Ole2Frame::presentation` reads the streams from the decoded compound file, in directory order (a storage, then its entries depth first, first stream of the name; an empty one counts as missing), as `extract_presentation` finds them in the encoded payload. It falls back to the encoded payload when the compound file would not be found there (a signature earlier in the wrapper or leading records, or past the first 4096 bytes) or no stream holds a picture. New `Ole2Frame::user_type`, the same for `ole_user_type`. | The host asks for the picture on every display rebuild; each call encoded the whole compound file and parsed it back (9.5 % of the main thread on drawings with OLE frames). |
+| `src/io/dwg/dwg_writer.rs` | Test `original_objects_hold_only_the_compared_kinds`. | |
+| `tests/awe_t566_regressions.rs`, `Cargo.toml` | New test target: object and entity EED of 600 objects survive two DWG saves (2004 and 2018) and the second save gives the same bytes. | `autotests = false`. |
+
+
+## T572 changes (DWG saves: viewport SUN and R2007+ material settings on 2004, R2000 ACIS bodies on R2007+)
+
+Comments carry `AWE (T572)`. See `docs/qa/work-audit-t549.md` (section T572)
+in the AWE CAD repository. Found on real drawings of the T549 sample (the SUN
+of a 2018 drawing lost on a 2004 save; an R2000 drawing whose 65 REGIONs the
+reference CAD application could not restore after a 2018 save, "Modeling
+Operation Error 75005") and reproduced on a drawing built by a public script
+(`tools/acad-audit/t572/sun-material.lsp`). The record layouts and values come
+from files that application saved itself (2018, 2004, 2000 saves of the same
+drawing); no CAD or modeler vendor code or documentation was used, and no
+customer drawing is in the tests.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/dwg_writer.rs` | New `store_pre_r2007_roundtrip` (2004 saves, on the copy the writer already makes): the viewport table's extension dictionary gets an `ACAD_XREC_ROUNDTRIP` XRecord with, for each VPORT, groups keyed `VTR_<lower left x>_<y>_<upper right x>_<y>_<setting>` (three decimals): `VISUALSTYLE` 340, `GRIDDISPLAY` 70, `GRIDMAJOR` 70, `DEFAULTLIGHTING` 280, `DEFAULTLIGHTINGTYPE` 70, `BRIGHTNESS` 141, `CONTRAST` 142 and, when the viewport has one, `SUNID` 360 (the record then owns the SUN). Each MATERIAL gets an `ACAD_XREC_ROUNDTRIP` XRecord holding a `MATERIAL` group: 148 translucence, 149 self-illumination, 149 reflectivity, 93 illumination model, 94 channel flags, 282 mode, then the map sources 72, 77, 171, 175, 179, 273 (diffuse, specular, reflection, opacity, bump, refraction). Earlier groups of these keys are replaced, other entries kept. Only for drawings read from an R2007+ DWG: one read from a pre-R2007 DWG keeps the records it was read with, and a drawing made in code or read from DXF is saved as before (no SUN; default settings). | The reference application's own 2004 save of a 2018 drawing writes exactly these records (same keys, order, group codes and value types) and restores the settings from them. AWE wrote the SUN with no owner (2004 VPORT records have no SUN field), so that application dropped it, and the R2007+ material fields were lost. |
+| `src/io/dwg/dwg_writer.rs` | New `prepare_pre_r2007_roundtrip` (R2007+ saves of a drawing read from a pre-R2007 DWG): the `VTR_` groups whose corners match a VPORT are put back on it (visual style, grid, default lighting, brightness, contrast, `sun_handle`; the SUN's owner becomes the VPORT) and removed; the viewport table's dictionary is kept, empty, as that application keeps it. The `MATERIAL` group is put back on the material's fields and removed; a dictionary left empty is removed with the material's link to it. | Saved as 2018, that application's 2004 file has the SUN on its viewport again and the material settings in the MATERIAL record, with no round-trip groups left. AWE does not edit these viewport and material fields, so the record holds their values. |
+| `src/io/dwg/dwg_stream_writers/object_writer/common.rs` | New `has_saved_by_object_version`; a SUN written to a 2004 file gets the ACAD `AcDbSavedByObjectVersion` marker (1070 0) unless its EED already has one, as VISUALSTYLE does since T552. | The reference application writes the same SUN body in 2004 with that marker and refused AWE's 2004 file without it (`ErrorStatus 53`; RECOVER: SUN `eWrongObjectType`), seen once the SUN was kept (above) on a drawing whose SUN had never been saved down. SUNs of real drawings that had gone down and up before already carried the marker. |
+| `src/entities/acis/upgrade.rs` (new), `src/entities/acis/mod.rs` | `SatDocument::upgraded_from_v400`: a SAT 4.0 document (which the parser lays out as 7.0 records with `0.0` edge parameters, `normalize_v400_tokens`) with every edge's start and end parameters computed from its vertices on its curve (line: projection on the direction; ellipse: eccentric angle, the end after the start, a closed edge one turn; a reversed edge takes the negated curve parameters), and a 7.0 header. `None` for 7.0+ documents and for bodies with another curve kind (left as before). | The SAB written for such a body kept the 400 header over 7.0-layout records with zero edge parameters. The reference application could not restore it in R2007+ files ("ASM body missing", modeling error 75005): 159 error lines and the REGIONs gone from their blocks on a real R2000 drawing saved as 2018. Its own 7.0+ saves of the same bodies hold these parameters; the computed ones equal its values on all 6 438 edges of that drawing (within 1e-9). |
+| `src/io/dwg/dwg_stream_writers/object_writer/entities.rs` | `sab_from_sat` writes a SAT 4.0 body through `upgraded_from_v400`. | Every R2007+ SAT-to-SAB path (inline SAB for 2007/2010, AcDs for 2013+, surfaces, history) goes through it. R2004 keeps a foreign SAT body as SAT text (T277). After the change the R2000 drawing above opens cleanly as 2010, 2013 and 2018 (AUDIT 0, the REGIONs' areas as in the original). |
+| `src/io/dxf/writer/section_writer.rs` | `queue_sab_data` (DXF R2013+ ACDSDATA) does the same. | Same body data. |
+| `src/io/dwg/dwg_writer.rs` (test `test_roundtrip_solid3d_r2004`), `tests/awe_t275_regressions.rs` (`custom_object_from_2004_is_kept_as_a_proxy_in_2018`), `tests/issue134.rs` (`opaque_auxiliary_objects_cannot_silently_disappear_on_version_change`) | Expectations brought in line with earlier writer decisions: a foreign SAT body stays SAT text in R2004 (T277); a proxy saved back to its own data format (2004) is the class's record again, byte for byte the record the 2004 file held (T318); an opaque object no longer blocks a save to another version, it is reported and kept as a proxy (T275). | These tests failed before T572; the writer behaviour they contradicted was chosen on the reference application's output. |
+| `src/io/dwg/dwg_stream_readers/object_reader/tables.rs` (tests only) | `make_reader` sets up the string and handle streams of an R2007+ reader (`setup_text_and_handle`). | `dimstyle_control_lists_every_style_for_dxf_71_340` read every R2018 handle as 0 because the test reader had no handle stream; the reader and writer code under test were right. |
+## T577 changes (DWG thumbnail written like the reference application)
+
+Comments carry `AWE (T577)`. AWE now renders a thumbnail when it saves a DWG
+(`awe-session`) and stores it in `CadDocument::preview`.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/preview.rs` | `build_preview` writes the 80-byte reserved header (code 1, all zeros) before a PNG image too, not only before a BMP. Test `png_roundtrips` checks the two descriptors and the PNG start offset. | AC1027 and AC1032 drawings saved by the reference application (AWE fixtures `tests/fixtures/acad/*-ac1027.dwg`, `*-ac1032.dwg`) hold header + PNG (`count = 2`); acadrust wrote the PNG alone. Observed file layout only. |
+
+## T575 changes (DWG read: E8 drawings, linetypes sharing a name, recover)
+
+Comments carry `AWE (T575)`. See `docs/qa/work-audit-t549.md` (section T575)
+in the AWE CAD repository. Found on real drawings by comparing the reader's
+records with the reference CAD application's AUDIT and RECOVER behaviour
+(observed behaviour only; no vendor code or documentation). No customer
+drawing is in the tests.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/dwg_document_builder.rs` | A linetype record replaces the default record of its name (ByBlock, ByLayer, Continuous), but never another record of the same file: a second source record of that name is added beside the first (`add_allow_duplicate`, as VPORT and LAYER do). Name lookups still find the first. | AC1015 drawing w0079 holds two LTYPE records whose names repeat other linetypes; the reference application's AUDIT reports the duplicate name and keeps both. The reader let the later record replace the earlier one, so the drawing lost linetypes on open and on every save: 2 in w0079 and 1 in each of 12 other drawings (13 of the 111 real drawings scanned); entity and object counts unchanged. |
+| `src/io/recover.rs` | `recreate_missing_block_records` looks for the lost record's BLOCK/ENDBLK markers among the stored records; `CadDocument::entities()` hides markers, so they were never found and the recreated record lost its real name and markers. | Test `recover_recreates_the_block_record_an_insert_names` failed on `origin/main`. |
+| `src/io/dwg/dwg_document_builder.rs`, `src/io/dwg/dwg_stream_readers/object_reader/common.rs`, `src/document.rs` | New `OBJ_FONT_TABLE_RECORD` (0x37). Strict and recover reads keep a record of that type which fails as a table record as an unlisted raw record (`font-table-record-kept`, a warning), so a drawing whose only damage they are opens without recover. New `CadDocument::font_table_records` and `drop_font_table_records`; the AWE save (`awe-dwg`) drops them. The acadrust writer alone still writes them back verbatim on a same-version save. | The reference application names these records AcDbFontTableRecord (E8: 457 records in 22 drawings, each holding only a handle and an empty EED list). It needs RECOVER for those drawings, its RECOVER keeps every one, and its save leaves them all out (5 drawings: RECOVER + SAVEAS keeps none of 106; the saves open normally, AUDIT 0). AWE's recover dropped them and its strict read failed on them. |
+| `src/io/dwg/dwg_document_builder.rs` | New `owned_list_without_dangling`: a recover read drops the dangling handles of an R2004+ owned-entity list and keeps the rest; a strict read still ends the list at its first dangling handle (T565). | E8 w0063 (AC1032): `*Model_Space` lists 533 handles, 18 of them in the object map, scattered through the list; after RECOVER the reference application counts exactly those 18. AWE kept 4 and left 1 294 entities of ordinary blocks out of their blocks the same way. Also gives w0444 the application's model space count (13 377). |
+| `src/io/dwg/dwg_document_builder.rs`, `src/document.rs`, `src/document/semantic_inventory.rs` | A strict read that ends an owned-entity list at its first dangling handle while later entries name records the file holds records the block and the number left out (`CadDocument::truncated_block_lists`, new crate-private field) and adds an `owned-list-truncated` warning. Nothing else changes: those entities stay unlisted (kept, written back unchanged on a same-version save, not drawn). | The reference application opens T549 w0085 normally with 2 607 entities in model space and counts 4 244 after RECOVER; E8 w0063 likewise (4 vs 18). The host now suggests RECOVER. Of 116 real drawings scanned only these two report it (w0063: 652 blocks, 1 308 entities; w0085: model space, 1 637). |
+| `src/io/dwg/dwg_stream_readers/object_reader/entities.rs` | `read_table_cell` reads the linked-data field as flags (bit 0: a data-link block follows) instead of comparing it with 1. | AC1024 drawing E8 w0010 stores 3 on cells of a table linked to a data link; every such table was misread from that cell on and recover dropped the ACAD_TABLE. The writer still writes the field as 0/1 (T572 scope). |
+| `src/io/dwg/read_e8_t575.rs` (tests), `src/io/dwg/mod.rs`, unit tests in the files above | `two_linetype_records_of_one_name_are_both_kept` (AC1015-AC1032, open and second save); `font_table_records_are_kept_on_read_and_can_be_dropped` (strict and recover reads keep the 0x37 records byte for byte, the writer keeps them, `drop_font_table_records` leaves them out; 0x36 still fails a strict read); `a_recover_read_skips_the_dangling_handles_of_an_owned_list`; `a_cell_with_linked_data_flags_3_reads_its_data_link`. | |
+
+Settled: the reference application's RECOVER of w0085 counts 4 244 in model
+space, as an AWE recover read does; its normal open counts 2 607, as an AWE
+strict read does.

@@ -49,6 +49,9 @@ pub mod sab;
 pub mod types;
 pub mod writer;
 
+// AWE (T572): SAT 4.0 bodies as 7.0 records for SAB.
+mod upgrade;
+
 pub use parser::SatParser;
 pub use sab::{SabReader, SabWriter};
 pub use types::*;

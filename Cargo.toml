@@ -141,6 +141,10 @@ name = "awe_t275_regressions"
 path = "tests/awe_t275_regressions.rs"
 
 [[test]]
+name = "awe_t566_regressions"
+path = "tests/awe_t566_regressions.rs"
+
+[[test]]
 name = "acad_layout_root_registration"
 path = "tests/acad_layout_root_registration.rs"
 

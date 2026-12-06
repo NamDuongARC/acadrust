@@ -17,9 +17,14 @@
 //!   data bits, R2007+ string-stream bits and handle references; the writer
 //!   emits a proxy object with the header re-encoded for the target and the
 //!   class data bits unchanged;
+//! - other version, R2007+ record saved as 2004 whose class data uses no
+//!   string stream (AWE T563): the record is written as an object of its own
+//!   class, header re-encoded for the target and class data bits unchanged,
+//!   as the reference CAD application writes such objects;
 //! - the object is left out only when it cannot be kept: no class entry to
 //!   name it, a record that does not parse, or R2007+ string-stream data
-//!   that a pre-R2007 record has no place for.
+//!   that an R13/R14 record has no place for (R2000/R2004 proxies carry it
+//!   inline, AWE T545).
 //!
 //! [`CadDocument::custom_object_saves`] reports the outcome per object before
 //! writing, so a host can warn the user.
@@ -40,6 +45,11 @@ pub enum CustomObjectSave {
     /// Written as an `ACAD_PROXY_OBJECT` that carries the class data in the
     /// source format.
     Proxy,
+    /// AWE (T563): written as an object of its own class in the target
+    /// version, with the class data bits of the source record unchanged.
+    /// Used for an R2007+ record saved as 2004 when its class data uses no
+    /// string stream: the two versions file such data alike.
+    Native,
     /// Left out of the saved file.
     Dropped(CustomObjectDropReason),
 }
@@ -52,8 +62,9 @@ pub enum CustomObjectDropReason {
     NoClass,
     /// The source record does not parse as a DWG object record.
     Unreadable,
-    /// The class data uses the R2007+ string stream, which a pre-R2007
-    /// record does not have.
+    /// The class data uses the R2007+ string stream, which an R13/R14
+    /// proxy record has no place for (R2000/R2004 proxies carry it inline,
+    /// AWE T545).
     TextStream,
     /// The target format (R12) has no non-graphical objects.
     NoObjects,
@@ -115,6 +126,8 @@ pub(crate) fn proxy_data_format(source: DxfVersion) -> i32 {
 ///
 /// `source` is the version `raw` was read from; `None` means the bytes carry
 /// no version and are written as they are (the writer's long-standing rule).
+/// `native` allows [`CustomObjectSave::Native`] (objects of unknown classes;
+/// AEC objects keep the proxy).
 pub(crate) fn custom_object_save(
     document: &CadDocument,
     class_name: &str,
@@ -122,6 +135,7 @@ pub(crate) fn custom_object_save(
     handle_bits: i64,
     source: Option<DxfVersion>,
     target: DxfVersion,
+    native: bool,
 ) -> CustomObjectSave {
     let Some(source) = source.filter(|source| *source != target) else {
         return CustomObjectSave::Verbatim;
@@ -135,8 +149,29 @@ pub(crate) fn custom_object_save(
     let Ok(body) = parse_raw_object(raw, handle_bits, source) else {
         return CustomObjectSave::Dropped(CustomObjectDropReason::Unreadable);
     };
-    if target < DxfVersion::AC1021 && body.text.bit_count > 0 {
+    // AWE (T545): an R2000/R2004 proxy carries R2007+ string data inline
+    // after its class data, followed by the string size and a set bit (the
+    // framing the reference CAD application writes, `write_proxy_object_fields`
+    // since T293), so such objects are kept. Only R13/R14 targets, which have
+    // no such framing, still leave them out.
+    if target < DxfVersion::AC1015 && body.text.bit_count > 0 {
         return CustomObjectSave::Dropped(CustomObjectDropReason::TextStream);
+    }
+    // AWE (T563/E1-CLS): the reference CAD application reads a proxy of a
+    // class it knows (`VLO-VL`, the Visual LISP data AutoLISP routines attach
+    // to entities) by that class's own reader, and refuses an R2007 body in a
+    // 2004 file: every such proxy became a zombie (`eOutOfRange`) and the
+    // FIELD and TABLECONTENT records read after them failed with
+    // `eWrongObjectType`, so the drawing needed RECOVER. When that application
+    // saves such a drawing as 2004 it writes the object under its class, with
+    // the class data bits of the 2007 record minus the trailing string-stream
+    // flag; without string data the two versions file the class data alike.
+    if native
+        && source >= DxfVersion::AC1021
+        && target == DxfVersion::AC1018
+        && body.text.bit_count == 0
+    {
+        return CustomObjectSave::Native;
     }
     CustomObjectSave::Proxy
 }
@@ -147,14 +182,15 @@ impl CadDocument {
     /// order.
     ///
     /// Saving to the source version writes every one back unchanged. Saving
-    /// to another version keeps each as a proxy object when it can, and
+    /// to another version keeps each as a proxy object (or, R2007+ to 2004
+    /// without string data, as an object of its class) when it can, and
     /// leaves it out otherwise; see [`CustomObjectSave`].
     pub fn custom_object_saves(&self, target: DxfVersion) -> Vec<CustomObjectReport> {
         let mut reports: Vec<CustomObjectReport> = self
             .objects
             .values()
             .filter_map(|object| {
-                let (handle, class_name, raw, handle_bits, source) = match object {
+                let (handle, class_name, raw, handle_bits, source, native) = match object {
                     ObjectType::Unknown {
                         type_name,
                         handle,
@@ -168,6 +204,7 @@ impl CadDocument {
                         raw.as_slice(),
                         *raw_dwg_handle_bits,
                         *raw_dwg_version,
+                        true,
                     ),
                     ObjectType::Arch(value) => (
                         value.handle,
@@ -175,13 +212,22 @@ impl CadDocument {
                         value.raw_dwg_data.as_deref()?,
                         value.raw_dwg_handle_bits,
                         value.raw_dwg_version,
+                        false,
                     ),
                     _ => return None,
                 };
                 Some(CustomObjectReport {
                     handle,
                     class_name: class_name.to_string(),
-                    save: custom_object_save(self, class_name, raw, handle_bits, source, target),
+                    save: custom_object_save(
+                        self,
+                        class_name,
+                        raw,
+                        handle_bits,
+                        source,
+                        target,
+                        native,
+                    ),
                 })
             })
             .collect();

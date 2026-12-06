@@ -344,6 +344,76 @@ pub(crate) fn object_class_names(object: &ObjectType) -> Vec<std::borrow::Cow<'_
     vec![Cow::Borrowed(name)]
 }
 
+/// Proxy data-format number of R2007 (AC1021) class data, the first format
+/// with a string stream.
+const R2007_DATA_FORMAT: i32 = 27;
+
+/// AWE (T563): split the strings an R2007+ proxy body carries inline in a
+/// pre-R2007 file back out of `payload`.
+///
+/// The reference CAD application files such a body as the class data, the
+/// string-stream bits, their size in bits (one 16-bit little-endian word below
+/// 0x8000, else two or three words with the high bit set on the lower ones, as
+/// an R2007 record sizes its string stream) and a set "has strings" bit; see
+/// the T293 writer in `write_proxy_object_fields`. Observed in real R2000
+/// drawings that a newer release saved with section and detail view styles:
+/// the inline part decodes exactly into the styles' strings. Written as they
+/// are into an R2007+ file, the reference application looked for the strings
+/// in the string stream, made the objects zombies and reported their
+/// dictionaries (`eNotThatKindOfClass`).
+///
+/// Returns the class data and the string bits, or `None` when the body does not
+/// end with that framing (last bit clear: no strings).
+fn split_inline_proxy_strings(payload: &ProxyPayload) -> Option<(ProxyPayload, ProxyPayload)> {
+    let bit_count = payload.bit_count as usize;
+    let data = payload.data();
+    let bit = |index: usize| {
+        data.get(index / 8)
+            .is_some_and(|byte| byte & (0x80 >> (index % 8)) != 0)
+    };
+    if bit_count < 17 || !bit(bit_count - 1) {
+        return None;
+    }
+    // The 16-bit little-endian word whose bits end at `end`.
+    let word = |end: usize| -> Option<u64> {
+        let start = end.checked_sub(16)?;
+        let byte = |from: usize| (0..8).fold(0u64, |acc, i| (acc << 1) | u64::from(bit(from + i)));
+        Some(byte(start) | (byte(start + 8) << 8))
+    };
+    let mut end = bit_count - 1;
+    let low = word(end)?;
+    end -= 16;
+    let size = if low & 0x8000 == 0 {
+        low
+    } else {
+        let middle = word(end)?;
+        end -= 16;
+        if middle & 0x8000 == 0 {
+            (middle << 15) | (low & 0x7FFF)
+        } else {
+            let high = word(end)?;
+            end -= 16;
+            (high << 30) | ((middle & 0x7FFF) << 15) | (low & 0x7FFF)
+        }
+    };
+    let size = usize::try_from(size).ok()?;
+    if size == 0 || size > end {
+        return None;
+    }
+    let start = end - size;
+    let take = |from: usize, to: usize| {
+        let count = to - from;
+        let mut bytes = vec![0u8; count.div_ceil(8)];
+        for index in 0..count {
+            if bit(from + index) {
+                bytes[index / 8] |= 0x80 >> (index % 8);
+            }
+        }
+        ProxyPayload::from_bits(&bytes, count as u32)
+    };
+    Some((take(0, start), take(start, end)))
+}
+
 const STALE_TABLE_STYLE_FLAG: i16 = 8;
 
 impl<'a> DwgObjectWriter<'a> {
@@ -398,7 +468,11 @@ impl<'a> DwgObjectWriter<'a> {
                 self.extension_dictionary_handle(handle)
                     .filter(|dictionary| self.document.objects.contains_key(dictionary))
             });
-            if self.document.original_objects.get(&handle) == Some(obj)
+            if self
+                .document
+                .original_objects
+                .get(&handle)
+                .is_some_and(|original| original.describes(obj))
                 && effective_dictionary == source_dictionary
             {
                 if let Some((_, raw)) = self.document.raw_records.get(&handle.value()) {
@@ -494,10 +568,12 @@ impl<'a> DwgObjectWriter<'a> {
                             value.handle,
                             value.owner,
                             &value.dxf_name,
+                            &value.cpp_class_name,
                             raw,
                             value.raw_dwg_handle_bits,
                             source,
                             Some((value.reactors.as_slice(), value.xdictionary_handle)),
+                            false,
                         );
                     }
                 }
@@ -526,10 +602,12 @@ impl<'a> DwgObjectWriter<'a> {
                             *handle,
                             *owner,
                             type_name,
+                            "",
                             raw,
                             *raw_dwg_handle_bits,
                             source,
                             None,
+                            true,
                         );
                     }
                 }
@@ -788,6 +866,16 @@ impl<'a> DwgObjectWriter<'a> {
         if self.document.dwg_source_version != Some(self.dxf_version)
             && !value.dxf_subclass.is_empty()
         {
+            // AWE (T545): a number that still names a class of that DXF name is
+            // kept. Two classes may share the DXF name (Architectural Desktop
+            // drawings), and the name alone finds only the last of them.
+            let same_name = self.document.classes.iter().any(|class| {
+                i32::from(class.class_number) == value.class_id
+                    && class.dxf_name.eq_ignore_ascii_case(&value.dxf_subclass)
+            });
+            if same_name {
+                return value.class_id;
+            }
             self.document
                 .classes
                 .get_by_name(&value.dxf_subclass)
@@ -893,14 +981,36 @@ impl<'a> DwgObjectWriter<'a> {
         if self.version.r2000_plus() {
             self.writer.write_bit(value.from_dxf);
         }
-        let payload = value.payload.data();
-        for bit_index in 0..value.payload.bit_count as usize {
-            let byte = payload.get(bit_index / 8).copied().unwrap_or(0);
-            self.writer
-                .write_bit((byte & (0x80 >> (bit_index % 8))) != 0);
-        }
-        let text_payload = value.text_payload.data();
-        for bit_index in 0..value.text_payload.bit_count as usize {
+        // AWE (T563): a proxy read from a pre-R2007 file whose class data is in
+        // an R2007+ format carries its strings inline, framed as below. An
+        // R2007+ target files them in the string stream again. Only proxies of
+        // the document read from such a file: the body of a proxy built from
+        // an R2007+ record has no framing to look for.
+        let read_inline = !value.from_dxf
+            && self
+                .document
+                .dwg_source_version
+                .is_some_and(|source| source < DxfVersion::AC1021)
+            && matches!(
+                self.document.objects.get(&value.handle),
+                Some(ObjectType::ProxyObject(_))
+            );
+        let split = if read_inline
+            && self.version.r2007_plus()
+            && value.text_payload.bit_count == 0
+            && value.dwg_version >= R2007_DATA_FORMAT
+        {
+            split_inline_proxy_strings(&value.payload)
+        } else {
+            None
+        };
+        let (payload, text) = match &split {
+            Some((payload, text)) => (payload, text),
+            None => (&value.payload, &value.text_payload),
+        };
+        self.write_payload_bits(payload);
+        let text_payload = text.data();
+        for bit_index in 0..text.bit_count as usize {
             let byte = text_payload.get(bit_index / 8).copied().unwrap_or(0);
             self.writer
                 .write_text_bit((byte & (0x80 >> (bit_index % 8))) != 0);
@@ -913,8 +1023,8 @@ impl<'a> DwgObjectWriter<'a> {
         // Observed on corpus G0 `c010` (6 proxies saved 2018 -> 2004, every one
         // data + strings + 17 bits). Without it the reference application
         // refused the drawing.
-        if !self.version.r2007_plus() && value.text_payload.bit_count > 0 {
-            let size = u64::from(value.text_payload.bit_count);
+        if !self.version.r2007_plus() && text.bit_count > 0 {
+            let size = u64::from(text.bit_count);
             if size >= 0x8000 {
                 if size >= 0x4000_0000 {
                     self.writer
@@ -932,7 +1042,28 @@ impl<'a> DwgObjectWriter<'a> {
             }
             self.writer.write_bit(true);
         }
-        for object_id in &value.object_ids {
+        self.write_proxy_references(&value.object_ids);
+        self.register_object(value.handle);
+    }
+
+    /// The class data bits of a proxy (or of a record kept as source bits),
+    /// written to the main stream as they are.
+    pub(super) fn write_payload_bits(&mut self, payload: &crate::objects::ProxyPayload) {
+        let data = payload.data();
+        for bit_index in 0..payload.bit_count as usize {
+            let byte = data.get(bit_index / 8).copied().unwrap_or(0);
+            self.writer
+                .write_bit((byte & (0x80 >> (bit_index % 8))) != 0);
+        }
+    }
+
+    /// The handle references of a proxy (or of a record kept as source
+    /// bits), in order, to the handle stream.
+    pub(super) fn write_proxy_references(
+        &mut self,
+        references: &[crate::objects::ProxyObjectReference],
+    ) {
+        for object_id in references {
             let reference_type = match object_id.kind {
                 crate::objects::ProxyReferenceKind::Undefined => DwgReferenceType::Undefined,
                 crate::objects::ProxyReferenceKind::SoftOwnership => {
@@ -947,7 +1078,6 @@ impl<'a> DwgObjectWriter<'a> {
             self.writer
                 .write_handle(reference_type, object_id.handle.value());
         }
-        self.register_object(value.handle);
     }
 
     fn write_block_visibility_parameter(&mut self, value: &BlockVisibilityParameter) {
@@ -1031,24 +1161,15 @@ impl<'a> DwgObjectWriter<'a> {
         // A visual style filed in the pre-R2010 layout must say so: the
         // reader rejects the record unless it carries the ACAD
         // `AcDbSavedByObjectVersion` marker that announces the down-level
-        // object version.
-        let extra: Vec<(u64, Vec<u8>)> = if self.version.r2010_plus() {
-            Vec::new()
-        } else {
-            let mut marker = crate::xdata::ExtendedDataRecord::new("ACAD");
-            marker.add_value(crate::xdata::XDataValue::String(
-                "AcDbSavedByObjectVersion".to_string(),
-            ));
-            marker.add_value(crate::xdata::XDataValue::Integer16(0));
-            self.encode_xdata_record(&marker).into_iter().collect()
-        };
-        self.write_common_non_entity_data_eed(
+        // object version. AWE (T552/E1-VS): the common object header adds the
+        // marker (`ensure_saved_by_object_version`) without disturbing the
+        // other ACAD values of the style.
+        self.write_common_non_entity_data(
             type_code,
             value.handle,
             value.owner,
             &value.reactors,
             &value.xdictionary_handle,
-            extra,
         );
         self.writer.write_variable_text(&value.description);
         self.writer.write_bit_long(value.style_type as i32);
@@ -1687,8 +1808,15 @@ impl<'a> DwgObjectWriter<'a> {
                         || self.document.dwg_source_version == Some(self.dxf_version))
                         && self.document.classes.get_by_name("VISUALSTYLE").is_some()
                 }
+                // AWE (T563): from R2004 too. The reference CAD application
+                // keeps the materials (with their extension dictionaries, such
+                // as `FBXASSET`) when it saves an R2007+ drawing as 2004, in the
+                // pre-R2007 layout `write_material` and the reader share. Left
+                // out of `ACAD_MATERIAL`, they were written unreferenced: that
+                // application dropped them with their dictionaries and made new
+                // default materials under new handles.
                 ObjectType::Material(_) => {
-                    (self.version.r2007_plus()
+                    (self.dxf_version >= DxfVersion::AC1018
                         || self.document.dwg_source_version == Some(self.dxf_version))
                         && self.document.classes.get_by_name("MATERIAL").is_some()
                 }
@@ -1702,6 +1830,7 @@ impl<'a> DwgObjectWriter<'a> {
                             raw,
                             value.raw_dwg_handle_bits,
                             value.raw_dwg_version,
+                            false,
                         )
                 }),
                 ObjectType::Unknown {
@@ -1727,6 +1856,7 @@ impl<'a> DwgObjectWriter<'a> {
                                 raw,
                                 *raw_dwg_handle_bits,
                                 *raw_dwg_version,
+                                true,
                             )
                     })
                 }

@@ -102,9 +102,10 @@ pub fn parse_preview(bytes: &[u8], base: u64) -> Option<Preview> {
 /// Build a preview container to be placed at file offset `base`.
 ///
 /// With `None` (or empty data) returns the minimal empty preview — the
-/// long-standing default that ACAD accepts as "no thumbnail". A BMP image is
-/// preceded by the 80-byte reserved header (code 1) exactly as ACAD writes
-/// it; PNG/WMF use a single image descriptor.
+/// long-standing default that ACAD accepts as "no thumbnail". A BMP or PNG
+/// image is preceded by the 80-byte reserved header (code 1) exactly as ACAD
+/// writes it (AWE (T577): observed for PNG in AC1027/AC1032 files); WMF uses a
+/// single image descriptor.
 pub fn build_preview(preview: Option<&Preview>, base: u64) -> Vec<u8> {
     let p = match preview {
         Some(p) if !p.data.is_empty() => p,
@@ -114,7 +115,8 @@ pub fn build_preview(preview: Option<&Preview>, base: u64) -> Vec<u8> {
     let (code, with_header) = match p.format {
         PreviewFormat::Bmp => (CODE_BMP, true),
         PreviewFormat::Wmf => (CODE_WMF, false),
-        PreviewFormat::Png => (CODE_PNG, false),
+        // AWE (T577): AC1027+ files saved by ACAD carry the header before the PNG too.
+        PreviewFormat::Png => (CODE_PNG, true),
     };
     let count = if with_header { 2usize } else { 1usize };
     let descriptors_len = 9 * count;
@@ -185,8 +187,12 @@ mod tests {
             data: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5],
         };
         let bytes = build_preview(Some(&img), base);
-        // one descriptor, no header
-        assert_eq!(bytes[20], 1);
+        // AWE (T577): two descriptors, header + PNG, as ACAD writes AC1027+
+        assert_eq!(bytes[20], 2);
+        assert_eq!(bytes[21], CODE_HEADER);
+        assert_eq!(bytes[30], CODE_PNG);
+        let s = u32::from_le_bytes([bytes[31], bytes[32], bytes[33], bytes[34]]) as u64;
+        assert_eq!(s, base + 16 + 4 + 1 + 18 + 80);
         assert_eq!(parse_preview(&bytes, base), Some(img));
     }
 

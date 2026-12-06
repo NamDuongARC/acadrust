@@ -34,39 +34,52 @@ pub enum OlePresentation {
 
 impl crate::entities::Ole2Frame {
     /// Extract the embedded picture from this frame's structured storage.
+    ///
+    /// AWE (T566): reads the streams straight from the decoded storage, in the
+    /// order the encoded compound file lists them, instead of encoding the
+    /// whole compound file and parsing it back on every call (each display
+    /// rebuild). Falls back to the encoded payload whenever the shortcut could
+    /// differ from it: the compound file would not be found in the encoded
+    /// blob, or none of its streams holds a picture.
     pub fn presentation(&self) -> Option<OlePresentation> {
+        if let Some(file) = self.direct_compound_file() {
+            if let Some(p) = presentation_from_streams(|name| storage_stream(&file.root, name)) {
+                return Some(p);
+            }
+        }
         extract_presentation(&self.encoded_payload())
+    }
+
+    /// The object's user type, as [`ole_user_type`] reads it from the encoded
+    /// payload. AWE (T566): without encoding the storage when it can.
+    pub fn user_type(&self) -> Option<String> {
+        match self.direct_compound_file() {
+            Some(file) => user_type_of(storage_stream(&file.root, "\u{1}CompObj")?),
+            None => ole_user_type(&self.encoded_payload()),
+        }
+    }
+
+    /// The decoded compound file when [`extract_presentation`] would find it in
+    /// the encoded payload: no CFB signature earlier in the bytes before it
+    /// (frame wrapper and leading records), within the first 4096 bytes.
+    fn direct_compound_file(&self) -> Option<&crate::compound_file::CompoundFile> {
+        let file = self.storage.compound_file.as_ref()?;
+        let mut prefix = self.envelope_bytes();
+        prefix.extend_from_slice(&crate::compound_file::BinaryRecord::join(
+            &self.storage.leading_records,
+        ));
+        let start = prefix.len();
+        prefix.extend_from_slice(&CFB_MAGIC);
+        let found = find_cfb(&prefix).map(|cfb| prefix.len() - cfb.len());
+        (found == Some(start)).then_some(file)
     }
 }
 
 /// Extract the picture from a raw OLE2FRAME data blob (frame header + CFB).
 pub fn extract_presentation(data: &[u8]) -> Option<OlePresentation> {
     if let Some(cfb) = find_cfb(data).and_then(Cfb::parse) {
-        // Native raster first — it's the full-quality object; the
-        // presentation stream is only a preview of it.
-        for name in ["\u{1}Ole10Native", "CONTENTS", "Package"] {
-            if let Some(stream) = cfb.stream(name) {
-                let body = native_body(name, &stream);
-                if is_raster(body) {
-                    return Some(OlePresentation::Raster(body.to_vec()));
-                }
-            }
-        }
-        // Cached presentation streams.
-        for name in ["\u{2}OlePres000", "\u{2}OlePres001", "\u{2}OlePres002"] {
-            if let Some(stream) = cfb.stream(name) {
-                if let Some(p) = decode_olepres(&stream) {
-                    return Some(p);
-                }
-            }
-        }
-        // Native metafile content (static metafile objects).
-        for name in ["CONTENTS", "\u{1}Ole10Native"] {
-            if let Some(stream) = cfb.stream(name) {
-                if let Some(p) = classify_metafile(native_body(name, &stream)) {
-                    return Some(p);
-                }
-            }
+        if let Some(p) = presentation_from_streams(|name| cfb.stream(name)) {
+            return Some(p);
         }
     }
     // Legacy fallback: scan the raw blob for a self-consistent BMP file.
@@ -74,12 +87,75 @@ pub fn extract_presentation(data: &[u8]) -> Option<OlePresentation> {
     scan_bmp(data).map(OlePresentation::Raster)
 }
 
+/// The picture among a compound file's streams, looked up by name.
+fn presentation_from_streams(stream: impl Fn(&str) -> Option<Vec<u8>>) -> Option<OlePresentation> {
+    // Native raster first — it's the full-quality object; the
+    // presentation stream is only a preview of it.
+    for name in ["\u{1}Ole10Native", "CONTENTS", "Package"] {
+        if let Some(stream) = stream(name) {
+            let body = native_body(name, &stream);
+            if is_raster(body) {
+                return Some(OlePresentation::Raster(body.to_vec()));
+            }
+        }
+    }
+    // Cached presentation streams.
+    for name in ["\u{2}OlePres000", "\u{2}OlePres001", "\u{2}OlePres002"] {
+        if let Some(stream) = stream(name) {
+            if let Some(p) = decode_olepres(&stream) {
+                return Some(p);
+            }
+        }
+    }
+    // Native metafile content (static metafile objects).
+    for name in ["CONTENTS", "\u{1}Ole10Native"] {
+        if let Some(stream) = stream(name) {
+            if let Some(p) = classify_metafile(native_body(name, &stream)) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// A stream of a decoded compound storage, as [`Cfb::stream`] reads it from
+/// the encoded file: the first stream of that name in directory order (the
+/// encoder lists a storage, then each of its entries depth first), `None`
+/// when that stream is empty.
+fn storage_stream(storage: &crate::compound_file::CompoundStorage, name: &str) -> Option<Vec<u8>> {
+    let stream = find_storage_stream(storage, name)?;
+    let bytes = stream.content.encode();
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+fn find_storage_stream<'s>(
+    storage: &'s crate::compound_file::CompoundStorage,
+    name: &str,
+) -> Option<&'s crate::compound_file::CompoundStream> {
+    use crate::compound_file::CompoundEntry;
+    for entry in &storage.entries {
+        match entry {
+            CompoundEntry::Stream(stream) if stream.name == name => return Some(stream),
+            CompoundEntry::Stream(_) => {}
+            CompoundEntry::Storage(child) => {
+                if let Some(stream) = find_storage_stream(child, name) {
+                    return Some(stream);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The object's user type ("Adobe Photoshop Image", "Paintbrush Picture"),
 /// read from the `\x01CompObj` stream of a raw OLE2FRAME data blob: the
 /// first length-prefixed ANSI string after the 28-byte stream header.
 pub fn ole_user_type(data: &[u8]) -> Option<String> {
     let cfb = find_cfb(data).and_then(Cfb::parse)?;
-    let stream = cfb.stream("\u{1}CompObj")?;
+    user_type_of(cfb.stream("\u{1}CompObj")?)
+}
+
+fn user_type_of(stream: Vec<u8>) -> Option<String> {
     let len = u32::from_le_bytes(stream.get(28..32)?.try_into().ok()?) as usize;
     let text = stream.get(32..32 + len)?;
     let text = text.split(|b| *b == 0).next().unwrap_or_default();
@@ -95,11 +171,12 @@ fn native_body<'a>(name: &str, stream: &'a [u8]) -> &'a [u8] {
     }
 }
 
+const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
 /// Locate the CFB signature within the blob (it sits after the OLE frame
 /// header, whose exact size varies by writer).
 fn find_cfb(data: &[u8]) -> Option<&[u8]> {
-    const MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
-    let pos = data.windows(8).take(4096).position(|w| w == MAGIC)?;
+    let pos = data.windows(8).take(4096).position(|w| w == CFB_MAGIC)?;
     Some(&data[pos..])
 }
 
@@ -542,5 +619,149 @@ mod tests {
             classify_metafile(&contents),
             Some(OlePresentation::Emf(emf))
         );
+    }
+
+    // AWE (T566): `Ole2Frame::presentation` / `user_type` read the decoded
+    // storage directly; they must give what the encoded payload gives.
+    use crate::compound_file::{
+        BinaryRecord, CompoundEntry, CompoundFile, CompoundStorage, CompoundStream,
+        CompoundStreamContent, StructuredStoragePayload,
+    };
+    use crate::entities::{Ole2Frame, OleFrameEnvelope};
+
+    fn stream(name: &str, data: &[u8]) -> CompoundEntry {
+        CompoundEntry::Stream(CompoundStream {
+            name: name.to_string(),
+            class_id: [0; 16],
+            state_bits: 0,
+            creation_time: 0,
+            modified_time: 0,
+            content: CompoundStreamContent::Binary(BinaryRecord::split(data, 4096)),
+        })
+    }
+
+    fn storage(name: &str, entries: Vec<CompoundEntry>) -> CompoundEntry {
+        CompoundEntry::Storage(CompoundStorage {
+            name: name.to_string(),
+            class_id: [0; 16],
+            state_bits: 0,
+            creation_time: 0,
+            modified_time: 0,
+            entries,
+        })
+    }
+
+    /// A raster file body: `tag` (PNG or BMP signature) then `len` bytes.
+    fn raster(tag: &[u8], len: usize, fill: u8) -> Vec<u8> {
+        let mut data = tag.to_vec();
+        data.resize(len, fill);
+        data
+    }
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    fn comp_obj(user_type: &str) -> Vec<u8> {
+        let mut data = vec![0u8; 28];
+        data.extend_from_slice(&(user_type.len() as u32 + 1).to_le_bytes());
+        data.extend_from_slice(user_type.as_bytes());
+        data.push(0);
+        data
+    }
+
+    fn frame(entries: Vec<CompoundEntry>, leading: &[u8]) -> Ole2Frame {
+        let mut frame = Ole2Frame::new();
+        frame.upper_left_corner = crate::types::Vector3::new(1.0, 9.0, 0.0);
+        frame.lower_right_corner = crate::types::Vector3::new(7.0, 2.0, 0.0);
+        frame.envelope = OleFrameEnvelope::Geometry {
+            marker: 0x55,
+            extension_records: BinaryRecord::split(&[1, 2, 3, 4], 4096),
+        };
+        let mut file = CompoundFile::default();
+        file.root.entries = entries;
+        frame.storage = StructuredStoragePayload {
+            leading_records: BinaryRecord::split(leading, 4096),
+            compound_file: Some(file),
+            trailing_records: Vec::new(),
+        };
+        frame
+    }
+
+    fn assert_same_as_encoded(frame: &Ole2Frame) {
+        let encoded = frame.encoded_payload();
+        assert_eq!(frame.presentation(), extract_presentation(&encoded));
+        assert_eq!(frame.user_type(), ole_user_type(&encoded));
+    }
+
+    #[test]
+    fn t566_root_raster_and_user_type_come_from_the_decoded_storage() {
+        let small = raster(b"BM", 300, 7);
+        let frame = frame(
+            vec![
+                stream("\u{1}CompObj", &comp_obj("Paintbrush Picture")),
+                stream("CONTENTS", &small),
+            ],
+            &[],
+        );
+        assert!(frame.direct_compound_file().is_some());
+        assert_eq!(frame.presentation(), Some(OlePresentation::Raster(small)));
+        assert_eq!(frame.user_type().as_deref(), Some("Paintbrush Picture"));
+        assert_same_as_encoded(&frame);
+    }
+
+    #[test]
+    fn t566_first_stream_in_directory_order_wins() {
+        // Depth first: the storage's own entries come before the root's later
+        // streams, as the encoder lays out the directory.
+        let nested = raster(PNG, 9000, 1);
+        let later = raster(PNG, 200, 2);
+        let frame = frame(
+            vec![
+                storage("Sub", vec![stream("CONTENTS", &nested)]),
+                stream("CONTENTS", &later),
+            ],
+            &[],
+        );
+        assert_eq!(frame.presentation(), Some(OlePresentation::Raster(nested)));
+        assert_same_as_encoded(&frame);
+    }
+
+    #[test]
+    fn t566_empty_first_match_hides_a_later_stream_of_that_name() {
+        let frame = frame(
+            vec![
+                stream("CONTENTS", &[]),
+                storage("Sub", vec![stream("CONTENTS", &raster(b"BM", 100, 3))]),
+                stream("Package", &raster(PNG, 5000, 4)),
+            ],
+            &[],
+        );
+        assert!(matches!(frame.presentation(), Some(OlePresentation::Raster(ref b)) if b.len() == 5000));
+        assert_same_as_encoded(&frame);
+    }
+
+    #[test]
+    fn t566_frame_without_picture_or_storage_matches_the_encoded_path() {
+        let none = frame(vec![stream("Other", &[1, 2, 3])], &[9, 9]);
+        assert_eq!(none.presentation(), None);
+        assert_eq!(none.user_type(), None);
+        assert_same_as_encoded(&none);
+
+        // A long leading record pushes the compound file past the 4096 bytes
+        // `find_cfb` scans: the direct path must not be taken.
+        let far = frame(vec![stream("CONTENTS", &raster(b"BM", 64, 5))], &[0u8; 5000]);
+        assert!(far.direct_compound_file().is_none());
+        assert_same_as_encoded(&far);
+
+        // A signature inside the leading bytes is found first by the encoded path.
+        let mut decoy = vec![0u8; 16];
+        decoy.extend_from_slice(&CFB_MAGIC);
+        let decoyed = frame(vec![stream("CONTENTS", &raster(b"BM", 64, 6))], &decoy);
+        assert!(decoyed.direct_compound_file().is_none());
+        assert_same_as_encoded(&decoyed);
+
+        let mut empty = Ole2Frame::new();
+        empty.storage = StructuredStoragePayload::default();
+        assert_eq!(empty.presentation(), None);
+        assert_same_as_encoded(&empty);
     }
 }

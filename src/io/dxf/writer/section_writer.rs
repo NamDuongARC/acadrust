@@ -1029,7 +1029,26 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     pub fn write_classes(&mut self, document: &CadDocument) -> Result<()> {
         self.writer.write_section_start("CLASSES")?;
 
+        // AWE (T563): some drawings carry class records named after built-in
+        // types and repeat them (a real 2004 drawing: 643 records, LWPOLYLINE,
+        // HATCH, XRECORD and LONG_TRANSACTION 86-87 times each, 299 names).
+        // The DWG writer keeps the table as read (records are positional
+        // there); in DXF a class is named, and the reference CAD application
+        // writes each class once and none for those built-in types (294
+        // records for that drawing).
+        const BUILT_IN_TYPES: &[&str] = &["LWPOLYLINE", "HATCH", "XRECORD", "LONG_TRANSACTION"];
+        let mut written = std::collections::HashSet::new();
         for class in document.classes.iter() {
+            if BUILT_IN_TYPES
+                .iter()
+                .any(|name| class.dxf_name.eq_ignore_ascii_case(name))
+                || !written.insert((
+                    class.dxf_name.to_ascii_uppercase(),
+                    class.cpp_class_name.to_ascii_uppercase(),
+                ))
+            {
+                continue;
+            }
             self.writer.write_string(0, "CLASS")?;
             self.writer.write_string(1, &class.dxf_name)?;
             self.writer.write_string(2, &class.cpp_class_name)?;
@@ -5677,13 +5696,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // Text height
         self.writer.write_double(40, attdef.height)?;
 
-        // Default value (a multiline one also lives in the embedded MTEXT;
-        // the reference application reads it from here too)
-        self.write_attribute_text_value(
-            multiline,
-            &attdef.default_value,
-            attdef.embedded_mtext.as_deref(),
-        )?;
+        // Default value. AWE (T529): written as held, also for a multiline
+        // definition; the full value lives in the embedded MTEXT below.
+        self.write_attribute_text_value(&attdef.default_value)?;
 
         // Rotation
         self.writer
@@ -5824,16 +5839,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
-    fn write_attribute_text_value(
-        &mut self,
-        multiline: bool,
-        value: &str,
-        embedded: Option<&MText>,
-    ) -> Result<()> {
-        let value = match embedded {
-            Some(mtext) if multiline => mtext.value.as_str(),
-            _ => value,
-        };
+    /// Group 1 of an ATTDEF/ATTRIB. AWE (T529): the single-line value as
+    /// held, even when the attribute is multiline. The reference application
+    /// writes an empty group 1 for a multiline attribute it saved (its value
+    /// is in the embedded MTEXT, which readers take); this writer used to put
+    /// the MTEXT value here, so a value the caller had emptied came back.
+    fn write_attribute_text_value(&mut self, value: &str) -> Result<()> {
         // DXF is line based: a line break in the value would end the group.
         if value.contains(['\n', '\r']) {
             let value = value.replace("\r\n", "\\P").replace(['\r', '\n'], "\\P");
@@ -5856,13 +5867,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // Text height
         self.writer.write_double(40, attrib.height)?;
 
-        // Value (a multiline one also lives in the embedded MTEXT; the
-        // reference application reads it from here too)
-        self.write_attribute_text_value(
-            multiline,
-            &attrib.value,
-            attrib.embedded_mtext.as_deref(),
-        )?;
+        // Value. AWE (T529): written as held, also for a multiline
+        // attribute; the full value lives in the embedded MTEXT below.
+        self.write_attribute_text_value(&attrib.value)?;
 
         // Rotation
         self.writer
@@ -12174,6 +12181,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             // which cause ACIS "NOT THAT KIND OF CLASS" errors in SAB.
             if let Ok(mut sat_doc) = crate::entities::acis::SatDocument::parse(&acis.sat_data) {
                 sat_doc.strip_for_sab();
+                // AWE (T572): a SAT 4.0 body as 7.0 records (edge parameters).
+                if let Some(upgraded) = sat_doc.upgraded_from_v400() {
+                    sat_doc = upgraded;
+                }
                 let sab = crate::entities::acis::SabWriter::write(&sat_doc);
                 self.sab_entries.push((entity_handle, sab));
             }

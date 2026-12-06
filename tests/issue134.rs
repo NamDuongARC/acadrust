@@ -547,15 +547,24 @@ fn opaque_auxiliary_objects_cannot_silently_disappear_on_version_change() {
         .read()
         .unwrap();
     read.version = DxfVersion::AC1027;
-    let mut output = Cursor::new(Vec::new());
-    let error = DwgWriter::write_to_writer(&mut output, &read)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains(CONTEXT) && error.contains(&auxiliary.to_string()),
-        "{error}"
-    );
-    assert!(output.into_inner().is_empty());
+    // AWE (T275): an opaque object no longer blocks a save to another
+    // version. It is reported before the save and written as a proxy that
+    // carries its class data, so it still does not disappear silently.
+    let report = read
+        .custom_object_saves(DxfVersion::AC1027)
+        .into_iter()
+        .find(|report| report.handle == auxiliary)
+        .expect("the opaque object is reported");
+    assert_eq!(report.class_name, CONTEXT);
+    assert_eq!(report.save, acadrust::CustomObjectSave::Proxy);
+    let saved = DwgReader::from_stream(Cursor::new(DwgWriter::write_to_vec(&read).unwrap()))
+        .read()
+        .unwrap();
+    let Some(ObjectType::ProxyObject(proxy)) = saved.objects.get(&auxiliary) else {
+        panic!("kept as a proxy, got {:?}", saved.objects.get(&auxiliary));
+    };
+    let class = saved.classes.get_by_name(CONTEXT).expect("class kept");
+    assert_eq!(proxy.class_id, i32::from(class.class_number));
 }
 
 #[test]

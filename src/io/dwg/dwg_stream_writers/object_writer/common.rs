@@ -896,14 +896,33 @@ impl<'a> DwgObjectWriter<'a> {
         // marker when it saves the style down to the pre-R2010 layout (this
         // writer adds it too, see `write_visual_style`); kept on an R2010+
         // record it announces the old layout for a record in the new one.
-        if self.version.r2010_plus()
-            && self
-                .document
-                .classes
-                .get_by_name("VISUALSTYLE")
-                .is_some_and(|class| class.class_number == type_code)
-        {
+        let visual_style = self
+            .document
+            .classes
+            .get_by_name("VISUALSTYLE")
+            .is_some_and(|class| class.class_number == type_code);
+        if visual_style && self.version.r2010_plus() {
             self.strip_saved_by_object_version(&mut eed);
+        } else if visual_style {
+            // AWE (T552/E1-VS): the pre-R2010 layout carries the marker.
+            self.ensure_saved_by_object_version(&mut eed);
+        }
+        // AWE (T572): a SUN filed in a 2004 drawing carries the marker too,
+        // as the reference CAD application writes it there (the record body is
+        // the same as in R2007+). Without it that application refused the
+        // whole file (`ErrorStatus 53`; RECOVER: SUN `eWrongObjectType`). A
+        // SUN that already has a marker (one went down and up before) is
+        // written as it is.
+        let sun = self
+            .document
+            .classes
+            .get_by_name("SUN")
+            .is_some_and(|class| class.class_number == type_code);
+        if sun
+            && self.dxf_version == crate::types::DxfVersion::AC1018
+            && !self.has_saved_by_object_version(&eed)
+        {
+            self.ensure_saved_by_object_version(&mut eed);
         }
         self.write_extended_data_with(&eed, &opaque_extra);
 
@@ -1073,6 +1092,107 @@ impl<'a> DwgObjectWriter<'a> {
         self.write_extended_data_with(xdata, &[]);
     }
 
+    /// AWE (T552/E1-VS): give a VISUALSTYLE filed in the pre-R2010 layout
+    /// exactly one ACAD `AcDbSavedByObjectVersion` marker, followed by its
+    /// object version (a 1070 integer), and leave every other ACAD value
+    /// where it is. A marker the style already carries keeps its place and
+    /// its version; otherwise the marker is appended, as the reference CAD
+    /// application does when it saves a style down: a style that also has
+    /// `AcRTDxfName`/`VISUALSTYLE` pairs ends with the marker.
+    ///
+    /// The marker used to be merged in as a modelled record, which replaced
+    /// the first string of the ACAD values (`AcRTDxfName`) with the marker
+    /// and left the version after `VISUALSTYLE` or at the end. The reference
+    /// application then failed to read the style (`eOutOfRange`,
+    /// `eDwgObjectImproperlyRead`) and refused the whole file.
+    fn ensure_saved_by_object_version(&self, eed: &mut crate::xdata::ExtendedData) {
+        use crate::xdata::{ExtendedDataRecord, XDataValue};
+        const MARKER: &str = "AcDbSavedByObjectVersion";
+        let Some(acad) = self.document.app_ids.get("ACAD") else {
+            return;
+        };
+        let acad_handle = acad.handle.value();
+        let mut values = eed.remove_record(&acad.name).map(|record| record.values);
+        if let Some(position) = eed
+            .raw_dwg_eed
+            .iter()
+            .position(|(app, _)| *app == acad_handle)
+        {
+            let (_, bytes) = eed.raw_dwg_eed.remove(position);
+            if values.is_none() {
+                // Verbatim bytes are in the encoding of the file they came from.
+                let source = self.document.dwg_source_version.unwrap_or(self.dxf_version);
+                values = crate::io::dwg::eed_codec::decode_values(
+                    &bytes,
+                    source >= crate::types::DxfVersion::AC1021,
+                    |handle| {
+                        self.document
+                            .layers
+                            .iter()
+                            .find(|layer| layer.handle.value() == handle)
+                            .map(|layer| layer.name.clone())
+                    },
+                );
+            }
+        }
+        let source_values = values.unwrap_or_default();
+        let mut kept = Vec::with_capacity(source_values.len() + 2);
+        let mut has_marker = false;
+        let mut iter = source_values.into_iter().peekable();
+        while let Some(value) = iter.next() {
+            if matches!(&value, XDataValue::String(text) if text == MARKER) {
+                let version = match iter.peek() {
+                    Some(XDataValue::Integer16(_)) => iter.next(),
+                    _ => None,
+                };
+                if !has_marker {
+                    has_marker = true;
+                    kept.push(value);
+                    kept.push(version.unwrap_or(XDataValue::Integer16(0)));
+                }
+                continue;
+            }
+            kept.push(value);
+        }
+        if !has_marker {
+            kept.push(XDataValue::String(MARKER.to_string()));
+            kept.push(XDataValue::Integer16(0));
+        }
+        let mut record = ExtendedDataRecord::new(&acad.name);
+        record.values = kept;
+        eed.add_record(record);
+    }
+
+    /// AWE (T572): whether `eed` already carries the ACAD
+    /// `AcDbSavedByObjectVersion` marker, as a decoded record or in verbatim
+    /// bytes.
+    fn has_saved_by_object_version(&self, eed: &crate::xdata::ExtendedData) -> bool {
+        use crate::xdata::XDataValue;
+        const MARKER: &str = "AcDbSavedByObjectVersion";
+        let Some(acad) = self.document.app_ids.get("ACAD") else {
+            return false;
+        };
+        let is_marker = |value: &XDataValue| matches!(value, XDataValue::String(s) if s == MARKER);
+        if eed
+            .get_record(&acad.name)
+            .is_some_and(|record| record.values.iter().any(is_marker))
+        {
+            return true;
+        }
+        let source = self.document.dwg_source_version.unwrap_or(self.dxf_version);
+        eed.raw_dwg_eed
+            .iter()
+            .filter(|(app, _)| *app == acad.handle.value())
+            .any(|(_, bytes)| {
+                crate::io::dwg::eed_codec::decode_values(
+                    bytes,
+                    source >= crate::types::DxfVersion::AC1021,
+                    |_| None,
+                )
+                .is_some_and(|values| values.iter().any(is_marker))
+            })
+    }
+
     /// AWE (T43/M6): remove the ACAD `AcDbSavedByObjectVersion` marker (the
     /// string and the object version after it) from `eed`, whether it is
     /// held as a verbatim block or as a decoded record.
@@ -1229,6 +1349,17 @@ impl<'a> DwgObjectWriter<'a> {
         self.document
             .classes
             .get_by_name(dxf_name)
+            .map(|c| c.class_number)
+            .unwrap_or(fallback)
+    }
+
+    /// AWE (T545): [`class_type_code`](Self::class_type_code) for an object
+    /// whose C++ class is known: two classes may share one DXF name, and only
+    /// the C++ name tells which one the object belongs to.
+    pub fn class_type_code_of(&self, dxf_name: &str, cpp_class_name: &str, fallback: i16) -> i16 {
+        self.document
+            .classes
+            .get_by_dxf_and_cpp_name(dxf_name, cpp_class_name)
             .map(|c| c.class_number)
             .unwrap_or(fallback)
     }

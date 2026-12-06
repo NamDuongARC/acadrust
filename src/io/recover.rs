@@ -127,7 +127,9 @@ pub(crate) fn recreate_missing_block_records(document: &mut CadDocument) -> usiz
         let mut end: Option<Handle> = None;
         let mut contents: Vec<Handle> = Vec::new();
         if let Some(lost) = lost {
-            for entity in document.entities() {
+            // AWE (T575): `entities()` hides BLOCK/ENDBLK markers; walk the
+            // stored records so the surviving markers are found.
+            for entity in document.entities.iter().map(|entity| entity.as_ref()) {
                 let common = entity.common();
                 if common.owner_handle != lost {
                     continue;

@@ -35,6 +35,9 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 #[path = "document/evaluated_block_tests.rs"]
 mod evaluated_block_tests;
+#[cfg(test)]
+#[path = "document/version_locked_eed_t554_tests.rs"]
+mod version_locked_eed_t554_tests;
 
 fn material_checker_texture(entries: &[XRecordEntry]) -> Option<MaterialTexture> {
     if !entries.iter().any(|entry| {
@@ -1247,6 +1250,10 @@ pub struct RecordSideData {
     block_entities: Option<Vec<Handle>>,
 }
 
+/// AWE (T575): DWG type code of AcDbFontTableRecord (see
+/// [`CadDocument::font_table_records`]).
+const FONT_TABLE_RECORD_TYPE: i16 = 0x37;
+
 /// A CAD document containing all drawing data
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1402,6 +1409,11 @@ pub struct CadDocument {
     /// re-emits them without adding them to any control or block list.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) unlisted_records: HashSet<Handle>,
+    /// AWE (T575): block records whose R2004+ owned-entity list a strict
+    /// read ended at a dangling handle while entries after it name records
+    /// the file holds, with how many such entries were left out of the block
+    /// (see [`truncated_block_lists`](CadDocument::truncated_block_lists)).
+    pub(crate) truncated_block_lists: Vec<(Handle, usize)>,
 
     /// AWE (T304): the source DIMSTYLE_CONTROL lists, `(hard-pointer list,
     /// entries)`. The hard-pointer list is DXF TABLE 71/340: AutoCAD files
@@ -1457,8 +1469,10 @@ pub struct CadDocument {
     /// (`ACADRUST_RAW_EXCLUDE`).
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) raw_records: HashMap<u64, (i16, Arc<crate::entities::RawRecord>)>,
+    /// As-read image of the objects whose source record the DWG writer re-emits
+    /// while they are unchanged (see [`OriginalObject`]).
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub(crate) original_objects: HashMap<Handle, ObjectType>,
+    pub(crate) original_objects: HashMap<Handle, OriginalObject>,
     /// Child record -> compound entity handle, captured with `raw_records`.
     /// Exclusions must serialize each compound entity and its children together.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -1495,6 +1509,52 @@ pub struct CadDocument {
 
     /// Next handle to assign
     next_handle: u64,
+}
+
+/// The as-read image of an object whose source record the DWG writer copies
+/// verbatim while the object still equals it (`ObjectWriter::write_object`):
+/// dynamic-block, associative and DGN line-style objects.
+///
+/// AWE (T566): only these kinds are compared on write, so the reader keeps only
+/// them, each boxed at its own size. Before, every object with a source record
+/// was cloned as a whole [`ObjectType`] (2 KB inline, the size of its largest
+/// variant) into a map that grew by rehashing: a drawing with 271 000 DGN
+/// line-style objects spent a third of its read there and held ~1 GB for it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum OriginalObject {
+    DynamicBlock(Box<crate::objects::DynamicBlockObject>),
+    Associative(Box<crate::objects::AssociativeObject>),
+    DgnLineStyle(Box<crate::objects::DgnLineStyleObject>),
+}
+
+impl OriginalObject {
+    /// Whether the writer compares `object` with an as-read image.
+    pub(crate) fn kept(object: &ObjectType) -> bool {
+        matches!(
+            object,
+            ObjectType::DynamicBlock(_) | ObjectType::Associative(_) | ObjectType::DgnLineStyle(_)
+        )
+    }
+
+    /// The image of `object`, `None` for a kind the writer does not compare.
+    pub(crate) fn of(object: &ObjectType) -> Option<Self> {
+        Some(match object {
+            ObjectType::DynamicBlock(value) => Self::DynamicBlock(Box::new(value.clone())),
+            ObjectType::Associative(value) => Self::Associative(Box::new(value.clone())),
+            ObjectType::DgnLineStyle(value) => Self::DgnLineStyle(Box::new(value.clone())),
+            _ => return None,
+        })
+    }
+
+    /// Whether `object` still equals this image.
+    pub(crate) fn describes(&self, object: &ObjectType) -> bool {
+        match (self, object) {
+            (Self::DynamicBlock(image), ObjectType::DynamicBlock(value)) => **image == *value,
+            (Self::Associative(image), ObjectType::Associative(value)) => **image == *value,
+            (Self::DgnLineStyle(image), ObjectType::DgnLineStyle(value)) => **image == *value,
+            _ => false,
+        }
+    }
 }
 
 impl CadDocument {
@@ -1643,6 +1703,7 @@ impl CadDocument {
             reactors_by_handle: HashMap::new(),
             block_entity_handles: HashMap::new(),
             unlisted_records: HashSet::new(),
+            truncated_block_lists: Vec::new(),
             dimstyle_control_lists: None,
             dwg_source_version: None,
             preview: None,
@@ -1820,6 +1881,53 @@ impl CadDocument {
             raw || !e.common().extended_data.raw_dwg_eed.is_empty()
         });
         raw_entities || self.eed_by_handle.values().any(|v| !v.is_empty())
+    }
+
+    /// AWE (T554): EED blocks of objects and table records that a DWG save to
+    /// `target` leaves out, as `(owner handle, APPID name)` sorted by handle.
+    ///
+    /// Objects and table records keep their EED as the source version's bytes.
+    /// The writer copies those bytes as they are while the source and `target`
+    /// use the same string encoding (code page before R2007, UTF-16 from
+    /// R2007); across the two it writes the record decoded on read instead.
+    /// A block that did not decode has no record and is lost. A block naming
+    /// an application the drawing has no APPID for is left out of every save,
+    /// so it is not listed here. Entity EED lives in each entity's
+    /// `extended_data` (verbatim blocks beside decoded records), which callers
+    /// can check themselves.
+    pub fn version_locked_eed(&self, target: DxfVersion) -> Vec<(Handle, String)> {
+        let Some(source) = self.dwg_source_version else {
+            return Vec::new();
+        };
+        if (source >= DxfVersion::AC1021) == (target >= DxfVersion::AC1021) {
+            return Vec::new();
+        }
+        let apps: HashMap<u64, &str> = self
+            .app_ids
+            .iter()
+            .map(|app| (app.handle.value(), app.name.as_str()))
+            .collect();
+        let mut lost = Vec::new();
+        for (handle, blocks) in &self.eed_by_handle {
+            if self.get_entity(*handle).is_some() {
+                continue;
+            }
+            // FIELD decodes its EED onto `Field::xdata`; the writer encodes that.
+            let decoded = match self.objects.get(handle) {
+                Some(ObjectType::Field(field)) => Some(&field.xdata),
+                _ => self.object_xdata.get(handle),
+            };
+            for (app, _) in blocks {
+                let Some(name) = apps.get(app) else {
+                    continue;
+                };
+                if decoded.is_none_or(|data| data.get_record(name).is_none()) {
+                    lost.push((*handle, (*name).to_owned()));
+                }
+            }
+        }
+        lost.sort_by_key(|(handle, _)| handle.value());
+        lost
     }
 
     /// Initialize default tables with standard entries
@@ -4010,6 +4118,45 @@ impl CadDocument {
     /// live, in no particular order (see [`is_unlisted_record`](Self::is_unlisted_record)).
     pub fn unlisted_records(&self) -> impl Iterator<Item = Handle> + '_ {
         self.unlisted_records.iter().copied()
+    }
+
+    /// AWE (T575): block records whose owned-entity list a strict DWG read
+    /// ended at its first dangling handle (as the reference application opens
+    /// such a drawing) although entries after it name records the file holds,
+    /// each with the number of those entries. Those entities stay in the
+    /// drawing as unlisted records (kept on save, not drawn); a recover read
+    /// skips the dangling handles and keeps them in the block, as the
+    /// application's RECOVER does. Empty after a recover read.
+    pub fn truncated_block_lists(&self) -> &[(Handle, usize)] {
+        &self.truncated_block_lists
+    }
+
+    /// AWE (T575): the AcDbFontTableRecord records (DWG type code 0x37) the
+    /// reader kept as source bytes, sorted by handle. They hold only a
+    /// handle; the reference application's RECOVER keeps them and its save
+    /// leaves them out.
+    pub fn font_table_records(&self) -> Vec<Handle> {
+        let mut handles: Vec<Handle> = self
+            .raw_records
+            .iter()
+            .filter(|(_, (type_code, _))| *type_code == FONT_TABLE_RECORD_TYPE)
+            .map(|(&handle, _)| Handle::from(handle))
+            .filter(|handle| self.unlisted_records.contains(handle))
+            .collect();
+        handles.sort_unstable_by_key(|handle| handle.value());
+        handles
+    }
+
+    /// AWE (T575): drop the records [`font_table_records`](Self::font_table_records)
+    /// lists, as the reference application does when it saves such a drawing.
+    /// Returns how many were dropped.
+    pub fn drop_font_table_records(&mut self) -> usize {
+        let handles = self.font_table_records();
+        for handle in &handles {
+            self.raw_records.remove(&handle.value());
+            self.unlisted_records.remove(handle);
+        }
+        handles.len()
     }
 
     /// AWE (T304): the DIMSTYLE_CONTROL hard-pointer list (DXF TABLE 71/340)
