@@ -101,6 +101,12 @@ pub struct SectionWriter<'a, W: DxfStreamWriter> {
     /// AWE (T126/G4): version of the DWG the document was read from, if any
     /// (set with `source_dwg_context`, without its fallback).
     document_dwg_source_version: Option<DxfVersion>,
+    /// AWE (T591): unknown objects read from DWG (no DXF groups) written as
+    /// `ACAD_PROXY_OBJECT`, by handle (see `unknown_object_proxy`).
+    unknown_object_proxies: HashMap<Handle, crate::objects::ProxyObject>,
+    /// AWE (T591): handles of objects and entities the document has but this
+    /// writer leaves out; XDATA handles (1005) naming them are dropped.
+    omitted_handles: HashSet<Handle>,
     /// AWE (T126/G5): T72/S3's conversion of pre-R2013 associative networks,
     /// built for DXF AC1027+ output (empty otherwise).
     assoc_upgrade: crate::io::dwg::dwg_stream_writers::object_writer::associative::AssocUpgrade,
@@ -110,6 +116,68 @@ pub struct SectionWriter<'a, W: DxfStreamWriter> {
     /// The associative object being written is an action parameter moved to
     /// its action (see `assoc_upgrade`).
     assoc_upgrading_param: bool,
+}
+
+/// AWE (T563): the class records the CLASSES section lists, in order. Some
+/// drawings carry class records named after built-in types and repeat them;
+/// the reference CAD application writes each class once and none for those
+/// built-in types.
+fn dxf_classes(document: &CadDocument) -> Vec<&crate::classes::DxfClass> {
+    const BUILT_IN_TYPES: &[&str] = &["LWPOLYLINE", "HATCH", "XRECORD", "LONG_TRANSACTION"];
+    let mut written = HashSet::new();
+    document
+        .classes
+        .iter()
+        .filter(|class| {
+            !BUILT_IN_TYPES
+                .iter()
+                .any(|name| class.dxf_name.eq_ignore_ascii_case(name))
+                && written.insert((
+                    class.dxf_name.to_ascii_uppercase(),
+                    class.cpp_class_name.to_ascii_uppercase(),
+                ))
+        })
+        .collect()
+}
+
+/// AWE (T591): the class number of each class in the DXF, by upper-case DXF
+/// and C++ name: a DXF class has no number of its own, the CLASSES section
+/// numbers them from 500 in the order listed.
+fn dxf_class_numbers(document: &CadDocument) -> HashMap<(String, String), i32> {
+    dxf_classes(document)
+        .into_iter()
+        .enumerate()
+        .map(|(index, class)| {
+            (
+                (
+                    class.dxf_name.to_ascii_uppercase(),
+                    class.cpp_class_name.to_ascii_uppercase(),
+                ),
+                500 + index as i32,
+            )
+        })
+        .collect()
+}
+
+/// AWE (T591): the DXF class number of a class: the one with both names
+/// (AEC drawings list two classes under one DXF name, T545), else the first
+/// one with the DXF name.
+fn dxf_class_number(
+    numbers: &HashMap<(String, String), i32>,
+    dxf_name: &str,
+    cpp_class_name: &str,
+) -> Option<i32> {
+    let dxf = dxf_name.to_ascii_uppercase();
+    numbers
+        .get(&(dxf.clone(), cpp_class_name.to_ascii_uppercase()))
+        .copied()
+        .or_else(|| {
+            numbers
+                .iter()
+                .filter(|((name, _), _)| *name == dxf)
+                .map(|(_, number)| *number)
+                .min()
+        })
 }
 
 /// AWE (T72/S5): anonymous dimension blocks (`*D…`) that no DIMENSION,
@@ -211,6 +279,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             skipped_blocks: HashSet::new(),
             skipped_handles: HashSet::new(),
             document_dwg_source_version: None,
+            unknown_object_proxies: HashMap::new(),
+            omitted_handles: HashSet::new(),
             assoc_upgrade: Default::default(),
             assoc_upgrading_body: false,
             assoc_upgrading_param: false,
@@ -231,6 +301,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.dxf_version >= DxfVersion::AC1027,
             );
         let mut set = HashSet::new();
+        self.unknown_object_proxies.clear();
+        let class_numbers = dxf_class_numbers(document);
         // Object handles — but EXCLUDE unsupported objects read from DWG that
         // have no DXF representation (Unknown with no raw_dxf_codes):
         // write_unknown_object skips those, so any reference to them would
@@ -246,12 +318,28 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     type_name,
                     ..
                 } => {
-                    if raw_dxf_codes.is_none() || is_unrestorable_assoc_object(type_name) {
+                    if is_unrestorable_assoc_object(type_name) {
+                        continue;
+                    }
+                    if raw_dxf_codes.is_none() {
+                        // AWE (T591): kept as a proxy when its DWG record
+                        // allows; added below once its references are known.
+                        if let Some(proxy) =
+                            self.unknown_object_proxy(document, obj, &class_numbers)
+                        {
+                            self.unknown_object_proxies.insert(*h, proxy);
+                        }
                         continue;
                     }
                 }
                 ObjectType::Arch(object) => {
                     if object.raw_dxf_codes.is_none() {
+                        // AWE (T591): AEC objects read from DWG, as above.
+                        if let Some(proxy) =
+                            self.unknown_object_proxy(document, obj, &class_numbers)
+                        {
+                            self.unknown_object_proxies.insert(*h, proxy);
+                        }
                         continue;
                     }
                 }
@@ -400,11 +488,30 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 None
             })
             .unwrap_or(Handle::NULL);
+        // AWE (T591): a proxy whose handle references would dangle is left
+        // out, as before (a reference to an object the DXF lacks makes strict
+        // readers reject the file on audit).
+        let candidates: HashSet<Handle> = self.unknown_object_proxies.keys().copied().collect();
+        self.unknown_object_proxies.retain(|_, proxy| {
+            proxy.object_ids.iter().all(|reference| {
+                reference.handle.is_null()
+                    || set.contains(&reference.handle)
+                    || candidates.contains(&reference.handle)
+            })
+        });
+        set.extend(self.unknown_object_proxies.keys().copied());
         // AWE (T72/S5): orphan anonymous dimension blocks are not written.
         let (blocks, skipped) = orphan_dimension_blocks(document);
         set.retain(|h| !skipped.contains(h));
         self.skipped_blocks = blocks;
         self.skipped_handles = skipped;
+        self.omitted_handles = document
+            .objects
+            .keys()
+            .chain(document.entity_index.keys())
+            .filter(|h| !set.contains(h))
+            .copied()
+            .collect();
         self.valid_handles = set;
         // Store ByLayer/ByBlock linetype handles for use as default in MLeader etc.
         if let Some(lt) = document.line_types.get("ByLayer") {
@@ -1036,19 +1143,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // there); in DXF a class is named, and the reference CAD application
         // writes each class once and none for those built-in types (294
         // records for that drawing).
-        const BUILT_IN_TYPES: &[&str] = &["LWPOLYLINE", "HATCH", "XRECORD", "LONG_TRANSACTION"];
-        let mut written = std::collections::HashSet::new();
-        for class in document.classes.iter() {
-            if BUILT_IN_TYPES
-                .iter()
-                .any(|name| class.dxf_name.eq_ignore_ascii_case(name))
-                || !written.insert((
-                    class.dxf_name.to_ascii_uppercase(),
-                    class.cpp_class_name.to_ascii_uppercase(),
-                ))
-            {
-                continue;
-            }
+        for class in dxf_classes(document) {
             self.writer.write_string(0, "CLASS")?;
             self.writer.write_string(1, &class.dxf_name)?;
             self.writer.write_string(2, &class.cpp_class_name)?;
@@ -1469,6 +1564,15 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             if !plotstyle_handle.is_null() {
                 self.writer.write_handle(390, plotstyle_handle)?;
             }
+        }
+        // AWE (T591): the layer's material (R2007+), as the reference
+        // application writes it after 390. It was not written, so the layer
+        // lost its material on a DXF save.
+        if self.dxf_version >= DxfVersion::AC1021
+            && !layer.material.is_null()
+            && self.valid_handles.contains(&layer.material)
+        {
+            self.writer.write_handle(347, layer.material)?;
         }
 
         // Plot flag (code 290 is Bool type - single byte in binary)
@@ -6255,6 +6359,18 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 ObjectType::RegisteredClass(obj) => self.write_registered_class_object_dxf(obj)?,
                 ObjectType::DgnLineStyle(obj) => self.write_dgn_line_style_object_dxf(obj)?,
                 ObjectType::ProxyObject(obj) => self.write_proxy_object_dxf(obj)?,
+                ObjectType::Arch(obj) if obj.raw_dxf_codes.is_none() => {
+                    // AWE (T591): an AEC object read from DWG goes out as a proxy.
+                    if let Some(mut proxy) = self.unknown_object_proxies.remove(handle) {
+                        proxy.reactors.retain(|h| self.valid_handles.contains(h));
+                        proxy.xdictionary_handle = proxy
+                            .xdictionary_handle
+                            .filter(|h| self.valid_handles.contains(h));
+                        self.write_proxy_object_dxf(&proxy)?;
+                        self.write_object_xdata(document, *handle, object)?;
+                    }
+                    continue;
+                }
                 ObjectType::Arch(obj) => {
                     self.write_unknown_object(
                         &obj.dxf_name,
@@ -6274,6 +6390,19 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     // written (see is_unrestorable_assoc_object); they were
                     // already excluded from valid_handles.
                     if is_unrestorable_assoc_object(type_name) {
+                        continue;
+                    }
+                    // AWE (T591): an object kept as DWG bytes goes out as a
+                    // proxy carrying its class data (as unknown entities do).
+                    if raw_dxf_codes.is_none() {
+                        if let Some(mut proxy) = self.unknown_object_proxies.remove(handle) {
+                            proxy.reactors.retain(|h| self.valid_handles.contains(h));
+                            proxy.xdictionary_handle = proxy
+                                .xdictionary_handle
+                                .filter(|h| self.valid_handles.contains(h));
+                            self.write_proxy_object_dxf(&proxy)?;
+                            self.write_object_xdata(document, *handle, object)?;
+                        }
                         continue;
                     }
                     self.write_unknown_object(
@@ -8235,6 +8364,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_handle(330, style.owner_handle)?;
         self.writer.write_subclass("AcDbMLeaderStyle")?;
 
+        // AWE (T591): style version, R2010+ (the DWG record has it from R2010).
+        if self.dxf_version >= DxfVersion::AC1024 {
+            self.writer.write_i16(179, 2)?;
+        }
+
         // Content type
         self.writer.write_i16(170, style.content_type as i16)?;
 
@@ -8287,8 +8421,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // Dogleg length
         self.writer.write_double(43, style.landing_distance)?;
 
-        // Style name
-        self.writer.write_string(3, &style.name)?;
+        // AWE (T591): group 3 is the description, as in the DWG record; the
+        // name is the ACAD_MLEADERSTYLE dictionary key. Writing the name here
+        // replaced the description and lost it on read.
+        self.writer.write_string(3, &style.description)?;
 
         // Arrow head block handle
         if let Some(h) = style.arrowhead_handle {
@@ -8310,15 +8446,16 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer
             .write_i16(174, style.text_left_attachment as i16)?;
 
+        // Text right attachment type (the reference application writes it
+        // right after the left one)
+        self.writer
+            .write_i16(178, style.text_right_attachment as i16)?;
+
         // Text angle type
         self.writer.write_i16(175, style.text_angle_type as i16)?;
 
         // Text alignment type
         self.writer.write_i16(176, style.text_alignment as i16)?;
-
-        // Text right attachment type
-        self.writer
-            .write_i16(178, style.text_right_attachment as i16)?;
 
         // Text color
         self.write_color_i32(93, style.text_color)?;
@@ -8373,6 +8510,21 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
         // Break gap size
         self.writer.write_double(143, style.break_gap_size)?;
+
+        // AWE (T591): attachment direction and top/bottom attachment exist from
+        // R2010, flag 298 from R2013, as in the DWG record. They were not
+        // written, so a vertical attachment came back as the default.
+        if self.dxf_version >= DxfVersion::AC1024 {
+            self.writer
+                .write_i16(271, style.text_attachment_direction as i16)?;
+            self.writer
+                .write_i16(272, style.text_bottom_attachment as i16)?;
+            self.writer
+                .write_i16(273, style.text_top_attachment as i16)?;
+        }
+        if self.dxf_version >= DxfVersion::AC1027 {
+            self.writer.write_bool(298, style.unknown_flag_298)?;
+        }
 
         Ok(())
     }
@@ -9657,6 +9809,103 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     }
 
     /// Write an unknown object, preserving raw group codes if available.
+    /// AWE (T591): the `ACAD_PROXY_OBJECT` an unknown object read from DWG is
+    /// written as, or `None` when it stays out of the DXF as before.
+    ///
+    /// The DWG reader keeps objects of classes it does not decode (DATATABLE,
+    /// VLO-VL, application objects) as their record bytes. The DXF writer left
+    /// them out, so a DXF save lost them and the dictionary entries naming
+    /// them. A CAD host saving an object whose application is not loaded
+    /// writes a proxy: class data as filed, tagged with the DWG format it was
+    /// filed in, and its handle references. The DWG writer does the same on a
+    /// save to another version (`raw_proxy`). Kept out: records that do not
+    /// split, classes the CLASSES section does not list, string-stream data
+    /// the target cannot frame, and data filed in a newer format than the
+    /// target (the reference application refuses a newer body, T563).
+    fn unknown_object_proxy(
+        &self,
+        document: &CadDocument,
+        object: &ObjectType,
+        class_numbers: &HashMap<(String, String), i32>,
+    ) -> Option<crate::objects::ProxyObject> {
+        // (type name, C++ class name, handle, owner, record, handle bits,
+        // source version, reactors and extension dictionary of the model)
+        let (type_name, cpp_class_name, handle, owner, raw, handle_bits, version, links) =
+            match object {
+                ObjectType::Unknown {
+                    type_name,
+                    handle,
+                    owner,
+                    raw_dxf_codes: None,
+                    raw_dwg_data: Some(raw),
+                    raw_dwg_handle_bits,
+                    raw_dwg_version,
+                } => (
+                    type_name,
+                    "",
+                    handle,
+                    owner,
+                    raw,
+                    *raw_dwg_handle_bits,
+                    *raw_dwg_version,
+                    None,
+                ),
+                // AEC objects keep their reactors and extension dictionary in
+                // the model, as the DWG writer's proxy takes them (T545).
+                ObjectType::Arch(arch) if arch.raw_dxf_codes.is_none() => (
+                    &arch.dxf_name,
+                    arch.cpp_class_name.as_str(),
+                    &arch.handle,
+                    &arch.owner,
+                    arch.raw_dwg_data.as_ref()?,
+                    arch.raw_dwg_handle_bits,
+                    arch.raw_dwg_version,
+                    Some((arch.reactors.clone(), arch.xdictionary_handle)),
+                ),
+                _ => return None,
+            };
+        let source = version.or(document.dwg_source_version)?;
+        if source < DxfVersion::AC1012 || source > self.dxf_version {
+            return None;
+        }
+        let class_id = dxf_class_number(class_numbers, type_name, cpp_class_name)?;
+        let body = crate::io::dwg::raw_proxy::parse_raw_object(raw, handle_bits, source).ok()?;
+        let (reactors, xdictionary) = links.unwrap_or((body.reactors, body.xdictionary));
+        let dwg_version = crate::io::dwg::raw_proxy::proxy_data_format(source);
+        // `write_proxy_body_dxf` frames string-stream bits only there.
+        const DHL_1021: i32 = 27;
+        if body.text.bit_count != 0
+            && (self.dxf_version < DxfVersion::AC1021 || dwg_version < DHL_1021)
+        {
+            return None;
+        }
+        let maintenance_version = if document.dwg_source_version == Some(source) {
+            i32::from(document.maintenance_version)
+        } else {
+            i32::from(
+                crate::io::dwg::dwg_stream_writers::aux_header_writer::dwg_maintenance_version(
+                    source,
+                ),
+            )
+        };
+        Some(crate::objects::ProxyObject {
+            handle: *handle,
+            owner: *owner,
+            reactors,
+            xdictionary_handle: xdictionary.filter(|x| !x.is_null()),
+            proxy_id: 499,
+            class_id,
+            dxf_subclass: type_name.clone(),
+            version: (maintenance_version << 16) | (dwg_version & 0xffff),
+            dwg_version,
+            maintenance_version,
+            from_dxf: false,
+            payload: body.payload,
+            text_payload: body.text,
+            object_ids: body.references,
+        })
+    }
+
     fn write_unknown_object(
         &mut self,
         type_name: &str,
@@ -9786,9 +10035,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     XDataValue::Handle(h) => {
                         // A handle that pointed at an omitted Arch object would
                         // otherwise remain as an unknown xdata reference.
-                        if !h.is_null()
-                            && (self.valid_handles.is_empty() || self.valid_handles.contains(h))
-                        {
+                        // AWE (T591): only handles of records this writer leaves
+                        // out are dropped. A null handle, or one the source file
+                        // already left unresolved, is application data kept as
+                        // filed: dropping it shifted the values after it
+                        // (AcDbBlockRepETag lost its 1005 on every DXF save).
+                        if !self.omitted_handles.contains(h) {
                             self.writer.write_handle(1005, *h)?;
                         }
                     }
@@ -11163,7 +11415,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_string(300, &cell.tooltip)?;
         self.writer.write_i32(91, cell.custom_data)?;
         self.write_table_custom_data_dxf(&cell.custom_data_items)?;
-        self.writer.write_i32(92, cell.has_linked_data as i32)?;
+        // AWE (T581): the DWG cell's linked-data flags (w0010: 3), not 0/1.
+        self.writer.write_i32(92, cell.linked_data_flags())?;
         if cell.has_linked_data {
             self.writer
                 .write_handle(340, cell.data_link_handle.unwrap_or(Handle::NULL))?;
@@ -11933,9 +12186,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // A polygonal clip boundary is a closed ring: the reference DXF repeats
         // the first point as the last and counts it in 91. An unclosed ring
         // leaves the reader short of a point and the drawing is discarded.
+        // AWE (T591): the point is added even when the ring already ends on
+        // its first point (some DWG records store it that way): the reader
+        // drops exactly one repeated closing point, so both forms come back
+        // as stored.
         let ring_is_closed = wipeout.clip_type == crate::entities::WipeoutClipType::Polygonal
-            && wipeout.clip_boundary_vertices.len() >= 3
-            && wipeout.clip_boundary_vertices.first() != wipeout.clip_boundary_vertices.last();
+            && wipeout.clip_boundary_vertices.len() >= 3;
 
         // Clip boundary count
         self.writer.write_i32(

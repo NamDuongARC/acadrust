@@ -651,10 +651,21 @@ fn normalize_entity_for_comparison(entity: &mut EntityType) {
                 // Layer may be inherited from the polyline after write/read
                 v.layer = String::new();
             }
+            // AWE (T581): the SEQEND record the writer adds and the reader
+            // keeps (6cfd98cb) is structural, not drawing data.
+            p.seqend = None;
+        }
+        // AWE (T581): vertex handles the writer assigns, SEQEND as above.
+        EntityType::Polyline2D(p) => {
+            for v in &mut p.vertices {
+                v.handle = Handle::NULL;
+            }
+            p.seqend = None;
         }
         // PolyfaceMesh: seqend handle + nested vertex/face EntityCommon
         EntityType::PolyfaceMesh(pf) => {
             pf.seqend_handle = None;
+            pf.seqend = None;
             for v in &mut pf.vertices {
                 normalize_entity_common(&mut v.common);
             }

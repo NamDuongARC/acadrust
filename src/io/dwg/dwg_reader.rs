@@ -1520,12 +1520,17 @@ impl<R: Read + Seek> DwgReader<R> {
                         if !failsafe && skipped_source_records != 0 {
                             return Err(DxfError::Parse(build_outcome.diagnostics.iter()
                                 // AWE (T276): skip the warnings for records that were kept.
+                                // AWE (T584): and the T575 warnings (a kept font table
+                                // record, an owned list a strict read ends early), so
+                                // the error names the record that failed (E8 w0444).
                                 .find(|diagnostic| !matches!(
                                     diagnostic.code.as_str(),
                                     "auxiliary-object-preserved"
                                         | "custom-object-preserved"
                                         | "unlisted-record-unreadable"
                                         | "legacy-vx-record-ignored"
+                                        | "font-table-record-kept"
+                                        | "owned-list-truncated"
                                 ))
                                 .map(|diagnostic| diagnostic.message.clone())
                                 .unwrap_or_else(|| "Invalid DWG object records".to_string())));

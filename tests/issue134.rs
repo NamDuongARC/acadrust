@@ -159,8 +159,11 @@ fn named_auxiliary_failures_are_preserved_in_strict_and_failsafe_reads() {
                     outcome.stats.skipped_source_records, 0,
                     "{version:?} {name}"
                 );
+                // AWE (T584): since T276 a kept auxiliary object is a warning
+                // (`auxiliary-object-preserved`), not a recovered error, so a
+                // strict read of such a drawing opens it normally.
                 assert!(
-                    outcome.stats.recovered(),
+                    !outcome.stats.recovered(),
                     "{version:?} {name}: {:?}",
                     outcome.stats.diagnostics
                 );

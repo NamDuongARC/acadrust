@@ -947,12 +947,36 @@ pub fn read_class_object_data(
             let path_option = reader.read_bit_short();
             let status_flags = reader.read_bit_long();
             let update_status = reader.read_variable_text();
-            let mut custom_data = Vec::new();
-            for _ in 0..count(reader.read_bit_long(), reader) {
-                custom_data.push(DataLinkCustomData {
+            let items = count(reader.read_bit_long(), reader);
+            // AWE (T581, E8 w0010): the reference application files each
+            // item as a soft pointer only, in every version: the main stream
+            // ends with the item count (2010 file and its own 2004 save) and
+            // the R2007+ string stream with the update status. Values (DXF
+            // 304), which this codec used to file after each pointer, follow
+            // only when a writer put them there: after the count in the main
+            // stream before R2007, at the end of the string stream from
+            // R2007. Handles live in their own stream, so the pointers read
+            // the same either way.
+            let mut custom_data: Vec<DataLinkCustomData> = (0..items)
+                .map(|_| DataLinkCustomData {
                     target: Handle::from(reader.read_handle()),
-                    value: reader.read_variable_text(),
-                });
+                    value: String::new(),
+                })
+                .collect();
+            let hard_owner = Handle::from(reader.read_handle());
+            for item in &mut custom_data {
+                let left = if version.r2007_plus() {
+                    reader.text_remaining_bits()
+                } else {
+                    reader.main_remaining_bits()
+                };
+                if left < 2 {
+                    break;
+                }
+                match reader.try_read_variable_text() {
+                    Some(value) => item.value = value,
+                    None => break,
+                }
             }
             ClassObjectData::DataLink(DataLink {
                 data_adapter,
@@ -973,7 +997,7 @@ pub fn read_class_object_data(
                 status_flags,
                 update_status,
                 custom_data,
-                hard_owner: Handle::from(reader.read_handle()),
+                hard_owner,
             })
         }
         "ACDBPERSSUBENTMANAGER" | "PERSUBENTMGR" => {
@@ -1143,4 +1167,99 @@ pub fn read_class_object_data(
         _ => return None,
     };
     Some(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::dwg::dwg_reference_type::DwgReferenceType;
+    use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
+
+    /// A DATALINK record as an AC1024 file stores it: `entries` are the
+    /// custom-data targets, each with an optional string after it.
+    fn data_link_reader(entries: &[(u64, Option<&str>)]) -> DwgMergedReader {
+        let mut w = DwgMergedWriter::new(DwgVersion::AC24, DxfVersion::AC1024);
+        w.save_position_for_size();
+        w.write_variable_text("AcSmTocDataAdapter2");
+        w.write_variable_text("");
+        w.write_variable_text("Sheet List Table");
+        w.write_variable_text("SheetSet?Drawing?Layout");
+        w.write_bit_long(1); // option
+        w.write_bit_long(131_072); // update option
+        w.write_bit_long(1); // flags
+        for value in [2020, 9, 1, 4, 59, 11, 220, 2] {
+            w.write_bit_short(value); // date, time, path option
+        }
+        w.write_bit_long(0); // status flags
+        w.write_variable_text(""); // update status
+        w.write_bit_long(entries.len() as i32);
+        for (target, text) in entries {
+            w.write_handle(DwgReferenceType::SoftPointer, *target);
+            if let Some(text) = text {
+                w.write_variable_text(text);
+            }
+        }
+        w.write_handle(DwgReferenceType::HardOwnership, 0);
+        w.write_bit_long(0x1234); // sentinel
+        let data = w.merge();
+        let hsb = w.handle_start_bits();
+        let mut reader = DwgMergedReader::new(data, DxfVersion::AC1024, hsb);
+        let size = reader.read_raw_long();
+        reader.setup_text_and_handle(size);
+        reader
+    }
+
+    fn read_data_link(reader: &mut DwgMergedReader) -> DataLink {
+        match read_class_object_data(reader, "DATALINK", DwgVersion::AC24, DxfVersion::AC1024) {
+            Some(ClassObjectData::DataLink(link)) => link,
+            other => panic!("DATALINK: {other:?}"),
+        }
+    }
+
+    /// AWE (T584, w0010 0xD9E2CCAD): the custom-data entries of a DWG
+    /// DATALINK are soft pointers with no string; reading a string per entry
+    /// ran past the string stream and the object stayed raw bytes. The reader
+    /// is T581's (values only after the hard owner); these tests pin it.
+    #[test]
+    fn data_link_custom_data_entries_are_soft_pointers_without_text() {
+        let mut reader = data_link_reader(&[(0xD9E2_CCAE, None), (0x77, None), (0x78, None)]);
+        let link = read_data_link(&mut reader);
+        assert_eq!(reader.read_bit_long(), 0x1234);
+        reader.check_error().expect("DATALINK record");
+        assert_eq!(link.data_adapter, "AcSmTocDataAdapter2");
+        assert_eq!(link.tooltip, "Sheet List Table");
+        assert_eq!(link.connection_string, "SheetSet?Drawing?Layout");
+        assert_eq!(
+            (link.option, link.update_option, link.flags),
+            (1, 131_072, 1)
+        );
+        assert_eq!((link.year, link.month, link.day), (2020, 9, 1));
+        assert_eq!((link.millisecond, link.path_option), (220, 2));
+        let targets: Vec<u64> = link.custom_data.iter().map(|d| d.target.value()).collect();
+        assert_eq!(targets, [0xD9E2_CCAE, 0x77, 0x78]);
+        assert!(link.custom_data.iter().all(|d| d.value.is_empty()));
+        assert!(link.hard_owner.is_null());
+    }
+
+    /// A record that does carry a string per entry still reads it.
+    #[test]
+    fn data_link_entry_text_is_read_when_the_string_stream_holds_it() {
+        let mut reader = data_link_reader(&[(0x77, Some("A1")), (0x78, Some("B2"))]);
+        let link = read_data_link(&mut reader);
+        assert_eq!(reader.read_bit_long(), 0x1234);
+        reader.check_error().expect("DATALINK record");
+        let values: Vec<&str> = link.custom_data.iter().map(|d| d.value.as_str()).collect();
+        assert_eq!(values, ["A1", "B2"]);
+        assert_eq!(link.custom_data[1].target.value(), 0x78);
+    }
+
+    #[test]
+    fn data_link_without_entries_reads_its_hard_owner() {
+        let mut reader = data_link_reader(&[]);
+        let link = read_data_link(&mut reader);
+        assert_eq!(reader.read_bit_long(), 0x1234);
+        reader.check_error().expect("DATALINK record");
+        assert!(link.custom_data.is_empty());
+        assert!(link.hard_owner.is_null());
+    }
 }

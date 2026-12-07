@@ -393,6 +393,7 @@ impl DxfReader {
         // Must follow `resolve_references`: handle-less legacy table records
         // (R12 STYLE entries) only receive their handles there, so running this
         // earlier would resolve every reference to a null handle.
+        name_multileader_styles(&mut document);
         rewire_stale_text_style_references(&mut document);
         rewire_dangling_layout_block_records(&mut document);
         document.ensure_model_layout();
@@ -944,6 +945,36 @@ fn rewire_dangling_layout_block_records(document: &mut CadDocument) {
             .find(|record| record.handle.value() == target)
         {
             record.layout = layout_handle;
+        }
+    }
+}
+
+/// AWE (T591): name each MLEADERSTYLE after the dictionary entry that holds it.
+///
+/// The record itself stores only a description (group 3); the style's name is
+/// its key in ACAD_MLEADERSTYLE. The reader first takes group 3 as the name, so
+/// a style whose description differs from its name came back misnamed.
+fn name_multileader_styles(document: &mut CadDocument) {
+    let mut names: Vec<(Handle, String)> = Vec::new();
+    for object in document.objects.values() {
+        if let crate::objects::ObjectType::Dictionary(dictionary) = object {
+            for (key, target) in &dictionary.entries {
+                if key.trim().is_empty() {
+                    continue;
+                }
+                if let Some(crate::objects::ObjectType::MultiLeaderStyle(_)) =
+                    document.objects.get(target)
+                {
+                    names.push((*target, key.clone()));
+                }
+            }
+        }
+    }
+    for (handle, name) in names {
+        if let Some(crate::objects::ObjectType::MultiLeaderStyle(style)) =
+            document.objects.get_mut(&handle)
+        {
+            style.name = name;
         }
     }
 }

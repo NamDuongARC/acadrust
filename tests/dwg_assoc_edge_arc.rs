@@ -42,6 +42,20 @@ fn encode(version: DxfVersion, edge: &AssocEdgeActionParam) -> Vec<u8> {
     DwgWriter::write_to_vec(&document).expect("write synthetic edge")
 }
 
+/// AWE (T581): what a `version` file gives back for `edge`. Before R2013 an
+/// arc or ellipse has no trailing real (T483, observed on the reference
+/// application's files): the writer leaves it out and the reader fills it
+/// with 0.
+fn expected(version: DxfVersion, edge: &AssocEdgeActionParam) -> AssocEdgeActionParam {
+    let mut expected = edge.clone();
+    if version < DxfVersion::AC1027 {
+        for index in edge.r2013_only_curve_values() {
+            expected.curve[index] = AssocCurveValue::Real(0.0);
+        }
+    }
+    expected
+}
+
 fn round_trip(version: DxfVersion, edge: &AssocEdgeActionParam) {
     let decoded = DwgReader::from_stream(Cursor::new(encode(version, edge)))
         .read_with_stats()
@@ -63,7 +77,7 @@ fn round_trip(version: DxfVersion, edge: &AssocEdgeActionParam) {
             }) => Some(value),
             _ => None,
         });
-    assert_eq!(actual, Some(edge));
+    assert_eq!(actual, Some(&expected(version, edge)), "{version:?}");
 }
 
 #[test]
@@ -112,6 +126,39 @@ fn composite_arc_keeps_four_scalars_and_following_line() {
     }
 }
 
+/// AWE (T581): an R2010 arc is three vectors and three reals (T483), so
+/// `arc()` is complete there and reads back with the zero trailing value.
+#[test]
+fn r2010_arcs_have_no_trailing_real() {
+    let mut nested = arc();
+    nested.action_type = 47;
+    nested.subcurve_kind = AssocSubcurveKind::None;
+    nested
+        .curve
+        .splice(0..0, [AssocCurveValue::Int(1), AssocCurveValue::Int(11)]);
+    for edge in [arc(), nested] {
+        let decoded = DwgReader::from_stream(Cursor::new(encode(DxfVersion::AC1024, &edge)))
+            .read_with_stats()
+            .expect("read synthetic edge");
+        assert_eq!(decoded.stats.skipped_source_records, 0);
+        let curve = decoded
+            .document
+            .objects
+            .values()
+            .find_map(|object| match object {
+                ObjectType::Associative(AssociativeObject {
+                    data: AssociativeData::EdgeActionParam(value),
+                    ..
+                }) => Some(value.curve.clone()),
+                _ => None,
+            })
+            .expect("edge");
+        let mut expected = edge.curve.clone();
+        expected.push(AssocCurveValue::Real(0.0));
+        assert_eq!(curve, expected, "type {}", edge.action_type);
+    }
+}
+
 #[test]
 fn incomplete_arcs_are_not_accepted_as_typed_edges() {
     let mut short = arc();
@@ -122,10 +169,11 @@ fn incomplete_arcs_are_not_accepted_as_typed_edges() {
     nested
         .curve
         .splice(0..0, [AssocCurveValue::Int(1), AssocCurveValue::Int(11)]);
+    // AWE (T581): from R2013 an arc needs its trailing real; before R2013
+    // `arc()` is complete (see `r2010_arcs_have_no_trailing_real`).
     for (version, edge) in [
         (DxfVersion::AC1024, short),
-        (DxfVersion::AC1024, arc()),
-        (DxfVersion::AC1024, nested),
+        (DxfVersion::AC1027, nested),
         (DxfVersion::AC1027, arc()),
         (DxfVersion::AC1032, arc()),
     ] {

@@ -942,6 +942,13 @@ pub struct TableCell {
     pub virtual_edge: i16,
     /// Has linked data.
     pub has_linked_data: bool,
+    /// AWE (T581): the R2010+ linked-data field as the source DWG stored it.
+    /// It is a flag set (bit 0: a data-link block follows); AC1024 drawing
+    /// E8 w0010 stores 3 on the cells of a table linked to a data link. The
+    /// writer keeps the other bits and sets bit 0 from `has_linked_data`
+    /// (see [`TableCell::linked_data_flags`]); 0 for a cell built in memory.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub linked_data_field: i32,
     /// Custom data value.
     pub custom_data: i32,
     /// Pre-R2010 edge flag byte.
@@ -991,6 +998,7 @@ impl TableCell {
             merged: 0,
             virtual_edge: 0,
             has_linked_data: false,
+            linked_data_field: 0,
             custom_data: 0,
             edge_flags: 0,
             value_handle: None,
@@ -1037,6 +1045,20 @@ impl TableCell {
             .first()
             .map(|c| c.value.display())
             .unwrap_or("")
+    }
+
+    /// AWE (T581): the linked-data field to write (R2010+ DWG cell, DXF 92):
+    /// the source bits of [`linked_data_field`](Self::linked_data_field) with
+    /// bit 0 set from [`has_linked_data`](Self::has_linked_data), which says
+    /// whether the data-link block follows. A cell read from DWG writes back
+    /// the value it was read with (w0010: 3 stays 3); a cell built in memory
+    /// writes 0 or 1 as before.
+    pub fn linked_data_flags(&self) -> i32 {
+        if self.has_linked_data {
+            self.linked_data_field | 1
+        } else {
+            self.linked_data_field & !1
+        }
     }
 
     pub fn binary_layout(&self) -> std::borrow::Cow<'_, TableCell> {

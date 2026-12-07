@@ -177,13 +177,21 @@ fn orphan_dimension_picture_is_not_exported_as_live_dwg_or_dxf_geometry() {
         let fixture = fixture(version);
         let mut document = CadDocument::with_version(version);
         DwgDocumentBuilder::new(fixture.objects()).build(&mut document);
+        // AWE (T276, T581): a DWG save keeps the orphans as unlisted records
+        // (in no block, not drawn, same owner) instead of dropping them: a
+        // save must not lose what the source file holds. They are still not
+        // live geometry.
         for _ in 0..2 {
             let bytes = DwgWriter::write_to_vec(&document).unwrap();
             document = DwgReader::from_stream(Cursor::new(bytes)).read().unwrap();
             assert_membership(&document, &fixture);
             for handle in &fixture.orphans {
-                assert!(
-                    document.get_entity(*handle).is_none(),
+                assert!(document.is_unlisted_record(*handle), "{version:?} {handle}");
+                assert_eq!(
+                    document
+                        .get_entity(*handle)
+                        .map(|e| e.common().owner_handle),
+                    Some(fixture.orphan_owner),
                     "{version:?} {handle}"
                 );
             }

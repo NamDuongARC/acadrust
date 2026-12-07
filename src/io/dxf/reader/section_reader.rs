@@ -9811,6 +9811,19 @@ impl<'a> SectionReader<'a> {
                         layer.line_weight = LineWeight::from_value(lw);
                     }
                 }
+                // AWE (T591): plot style and material of the layer (hard
+                // pointers). Both were ignored, so every layer read from DXF
+                // lost them.
+                390 => {
+                    if let Ok(h) = u64::from_str_radix(pair.value_string.trim(), 16) {
+                        layer.plotstyle_handle = Handle::new(h);
+                    }
+                }
+                347 => {
+                    if let Ok(h) = u64::from_str_radix(pair.value_string.trim(), 16) {
+                        layer.material = Handle::new(h);
+                    }
+                }
                 1001 => {
                     self.reader.push_back(pair);
                     let (xdata, next_pair) = self.read_extended_data()?;
@@ -10318,6 +10331,10 @@ impl<'a> SectionReader<'a> {
             } else if pair.code == 0 && pair.value_string == "DIMSTYLE" {
                 self.reader.record_xdata(true);
                 if let Some(mut dimstyle) = self.read_dimstyle_entry()? {
+                    if document.version < DxfVersion::AC1024 {
+                        dimstyle.dimmzf = 0.0;
+                        dimstyle.dimaltmzf = 0.0;
+                    }
                     // DXF names the dimension text style only by handle (group 340);
                     // resolve the name from the STYLE table, which is read first.
                     if !dimstyle.dimtxsty_handle.is_null() {
@@ -10342,6 +10359,13 @@ impl<'a> SectionReader<'a> {
     fn read_dimstyle_entry(&mut self) -> Result<Option<DimStyle>> {
         // Omitted groups use the DXF format's built-in defaults.
         let mut ds = DimStyle::dxf_defaults("Standard");
+        // AWE (T591): DIMMZF and DIMALTMZF have no DXF group (the reference
+        // application's DXF never carries them); its R2010+ DWG records hold
+        // 100, the host default. 0 changed the sub-unit factor of every style
+        // read from DXF. `read_dimstyle_table` keeps 0 before R2010, where the
+        // DWG record has no such field either.
+        ds.dimmzf = 100.0;
+        ds.dimaltmzf = 100.0;
         let mut seen_table_flags = false;
 
         while let Some(pair) = self.reader.read_pair()? {
@@ -17134,6 +17158,14 @@ impl<'a> SectionReader<'a> {
             }
 
             match pair.code {
+                // AWE (T591): the proxy graphics the reference application
+                // writes under AcDbEntity (AcDbWipeout has no 92/160/310), as
+                // the DWG reader keeps them; they were dropped.
+                92 | 160 => wipeout.common.graphic_data = Some(Vec::new()),
+                310 => append_hex_bytes(
+                    wipeout.common.graphic_data.get_or_insert_with(Vec::new),
+                    &pair.value_string,
+                ),
                 8 => wipeout.common.layer = pair.value_string.clone(),
                 62 => {
                     if let Some(color_index) = pair.as_i16() {
@@ -17236,6 +17268,16 @@ impl<'a> SectionReader<'a> {
                     self.try_read_common_entity_code(&pair, &mut wipeout.common)?;
                 }
             }
+        }
+
+        // AWE (T591): a polygonal boundary repeats its first point as the last
+        // in DXF (the writer adds it back); the DWG record and the model keep
+        // the ring open. Kept, it added a point on every DXF round trip.
+        if wipeout.clip_type == crate::entities::wipeout::WipeoutClipType::Polygonal
+            && wipeout.clip_boundary_vertices.len() >= 4
+            && wipeout.clip_boundary_vertices.first() == wipeout.clip_boundary_vertices.last()
+        {
+            wipeout.clip_boundary_vertices.pop();
         }
 
         wipeout.insertion_point = insertion_point.get_point().unwrap_or(Vector3::zero());
@@ -21260,6 +21302,11 @@ impl<'a> SectionReader<'a> {
     /// Read an MLEADERSTYLE object
     fn read_multileader_style(&mut self) -> Result<Option<MultiLeaderStyle>> {
         let mut style = MultiLeaderStyle::new("Standard");
+        // AWE (T591): groups 272/273 exist from R2010. Without them the style
+        // has both at 9 (center of text), as the DWG reader sets for pre-R2010
+        // records (T274/R6).
+        style.text_top_attachment = crate::objects::TextAttachmentType::from(9);
+        style.text_bottom_attachment = crate::objects::TextAttachmentType::from(9);
 
         while let Some(pair) = self.reader.read_pair()? {
             if pair.code == 0 {
@@ -21277,8 +21324,125 @@ impl<'a> SectionReader<'a> {
                         style.owner_handle = Handle::new(h);
                     }
                 }
-                3 => style.name = pair.value_string.clone(),
-                300 => style.description = pair.value_string.clone(),
+                // AWE (T591): 3 is the description (the DWG field at the same
+                // place); the style's name is its ACAD_MLEADERSTYLE dictionary
+                // key, set after the OBJECTS section (`name_multileader_styles`).
+                // The name keeps 3 as a fallback for a style no dictionary lists.
+                3 => {
+                    style.description = pair.value_string.clone();
+                    style.name = pair.value_string.clone();
+                }
+                // AWE (T591): 300 is the default MTEXT contents, what the writer
+                // writes and the reference application writes there.
+                300 | 304 => style.default_text = pair.value_string.clone(),
+                171 => {
+                    if let Some(v) = pair.as_i16() {
+                        style.multileader_draw_order =
+                            crate::objects::MultiLeaderDrawOrderType::from(v);
+                    }
+                }
+                172 => {
+                    if let Some(v) = pair.as_i16() {
+                        style.leader_draw_order = crate::objects::LeaderDrawOrderType::from(v);
+                    }
+                }
+                90 => {
+                    if let Some(v) = pair.as_i32() {
+                        style.max_leader_points = v;
+                    }
+                }
+                40 => {
+                    if let Some(v) = pair.as_double() {
+                        style.first_segment_angle = v;
+                    }
+                }
+                41 => {
+                    if let Some(v) = pair.as_double() {
+                        style.second_segment_angle = v;
+                    }
+                }
+                297 => {
+                    if let Some(v) = pair.as_bool() {
+                        style.text_always_left = v;
+                    }
+                }
+                46 => {
+                    if let Some(v) = pair.as_double() {
+                        style.align_space = v;
+                    }
+                }
+                94 => {
+                    if let Some(v) = pair.as_i32() {
+                        style.block_content_color = color_from_i32(v);
+                    }
+                }
+                47 => {
+                    if let Some(v) = pair.as_double() {
+                        style.block_content_scale_x = v;
+                    }
+                }
+                49 => {
+                    if let Some(v) = pair.as_double() {
+                        style.block_content_scale_y = v;
+                    }
+                }
+                140 => {
+                    if let Some(v) = pair.as_double() {
+                        style.block_content_scale_z = v;
+                    }
+                }
+                293 => {
+                    if let Some(v) = pair.as_bool() {
+                        style.enable_block_scale = v;
+                    }
+                }
+                141 => {
+                    if let Some(v) = pair.as_double() {
+                        style.block_content_rotation = v;
+                    }
+                }
+                294 => {
+                    if let Some(v) = pair.as_bool() {
+                        style.enable_block_rotation = v;
+                    }
+                }
+                177 => {
+                    if let Some(v) = pair.as_i16() {
+                        style.block_content_connection =
+                            crate::objects::BlockContentConnectionType::from(v);
+                    }
+                }
+                295 => {
+                    if let Some(v) = pair.as_bool() {
+                        style.property_changed = v;
+                    }
+                }
+                143 => {
+                    if let Some(v) = pair.as_double() {
+                        style.break_gap_size = v;
+                    }
+                }
+                271 => {
+                    if let Some(v) = pair.as_i16() {
+                        style.text_attachment_direction =
+                            crate::objects::TextAttachmentDirectionType::from(v);
+                    }
+                }
+                272 => {
+                    if let Some(v) = pair.as_i16() {
+                        style.text_bottom_attachment = crate::objects::TextAttachmentType::from(v);
+                    }
+                }
+                273 => {
+                    if let Some(v) = pair.as_i16() {
+                        style.text_top_attachment = crate::objects::TextAttachmentType::from(v);
+                    }
+                }
+                298 => {
+                    if let Some(v) = pair.as_bool() {
+                        style.unknown_flag_298 = v;
+                    }
+                }
                 170 => {
                     if let Some(v) = pair.as_i16() {
                         style.content_type = crate::objects::LeaderContentType::from(v);
@@ -21289,9 +21453,10 @@ impl<'a> SectionReader<'a> {
                         style.path_type = crate::objects::MultiLeaderPathType::from(v);
                     }
                 }
+                // AWE (T591): 91/93/94 are CMC longs (method byte + value).
                 91 => {
                     if let Some(v) = pair.as_i32() {
-                        style.line_color = Color::from_index(v as i16);
+                        style.line_color = color_from_i32(v);
                     }
                 }
                 92 => {
@@ -21331,7 +21496,7 @@ impl<'a> SectionReader<'a> {
                 }
                 93 => {
                     if let Some(v) = pair.as_i32() {
-                        style.text_color = Color::from_index(v as i16);
+                        style.text_color = color_from_i32(v);
                     }
                 }
                 292 => {
@@ -21364,7 +21529,6 @@ impl<'a> SectionReader<'a> {
                         style.scale_factor = v;
                     }
                 }
-                304 => style.default_text = pair.value_string.clone(),
                 340 => {
                     if let Ok(h) = u64::from_str_radix(&pair.value_string, 16) {
                         style.line_type_handle = Some(Handle::new(h));

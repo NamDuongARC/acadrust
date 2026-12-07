@@ -3616,7 +3616,9 @@ impl<'a> DwgObjectWriter<'a> {
         for data in &cell.custom_data_items {
             self.write_table_custom_data(data);
         }
-        self.writer.write_bit_long(cell.has_linked_data as i32);
+        // AWE (T581): a flag set (bit 0: the data-link block follows), written
+        // back as read; w0010 stores 3. Writing it as 0/1 turned 3 into 1.
+        self.writer.write_bit_long(cell.linked_data_flags());
         if cell.has_linked_data {
             self.writer.write_handle(
                 DwgReferenceType::HardPointer,

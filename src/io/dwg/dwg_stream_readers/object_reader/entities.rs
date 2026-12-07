@@ -3721,7 +3721,9 @@ fn read_table_cell(reader: &mut DwgMergedReader, version: DwgVersion) -> TableCe
     // AWE (T575): a flag set, not a boolean. AC1024 drawing E8 w0010 stores 3
     // on cells of a table linked to a data link, followed by the link
     // block; reading only 1 as "linked" misread every such cell.
-    cell.has_linked_data = reader.read_bit_long() & 1 != 0;
+    // AWE (T581): keep the whole field so the writer writes it back.
+    cell.linked_data_field = reader.read_bit_long();
+    cell.has_linked_data = cell.linked_data_field & 1 != 0;
     if cell.has_linked_data {
         let handle = reader.read_handle();
         cell.data_link_handle = (handle != 0).then(|| Handle::from(handle));

@@ -815,13 +815,25 @@ impl<'a> DwgObjectWriter<'a> {
                 self.writer.write_bit_long(value.status_flags);
                 self.writer.write_variable_text(&value.update_status);
                 self.writer.write_bit_long(value.custom_data.len() as i32);
+                // AWE (T581): as the reference application files them in
+                // every version (E8 w0010 and its 2004 save): each item a soft
+                // pointer (code 4), no string, then the hard owner. Was a
+                // hard-owner reference followed by a string per item, so the
+                // application's records did not decode and this writer's
+                // records owned the objects they name. Values (DXF 304) go
+                // after the count (main stream, or the end of the R2007+
+                // string stream), and only when there is one.
                 for item in &value.custom_data {
                     self.writer
-                        .write_handle(DwgReferenceType::HardOwnership, item.target.value());
-                    self.writer.write_variable_text(&item.value);
+                        .write_handle(DwgReferenceType::SoftPointer, item.target.value());
                 }
                 self.writer
                     .write_handle(DwgReferenceType::HardOwnership, value.hard_owner.value());
+                if value.custom_data.iter().any(|item| !item.value.is_empty()) {
+                    for item in &value.custom_data {
+                        self.writer.write_variable_text(&item.value);
+                    }
+                }
             }
             ClassObjectData::PersistentSubentityManager(value) => {
                 self.writer.write_bit_long(value.class_version);

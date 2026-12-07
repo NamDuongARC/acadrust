@@ -51,6 +51,18 @@ pub(crate) fn unwind_message(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod read_e8_t575;
 
+// AWE (T581): saves of unlisted raw records, linked table cells, DATALINK.
+#[cfg(test)]
+mod write_t581;
+
+// AWE (T584): strict read errors name the failed record.
+#[cfg(test)]
+mod read_t584;
+
+// AWE (T590): an ACAD_PLOTSTYLENAME dictionary with a dangling default is rebuilt.
+#[cfg(test)]
+mod read_t590;
+
 #[cfg(test)]
 mod unwind_tests {
     #[test]

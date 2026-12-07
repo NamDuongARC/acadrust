@@ -69,8 +69,15 @@ fn writing_many_blocks_scales_linearly() {
     // Linear is 4x, quadratic 16x; below a few milliseconds the ratio is noise.
     let ratio = b.as_secs_f64() / a.as_secs_f64().max(0.005);
     eprintln!("{N} blocks {a:?}, {} blocks {b:?}, ratio {ratio:.1}", N * 4);
+    // AWE (T590): measured on Windows (WINPC, idle): the release
+    // build takes 4.1-4.8x as long (linear); the debug build 5.5-8.4x idle and
+    // 11-17x while other builds ran (T581), from allocator and cache effects
+    // of unoptimised code, not a quadratic path. The release build keeps the
+    // tight bound; the debug bound only has to stay below a quadratic writer,
+    // which is 16x before the debug overhead on top.
+    let bound = if cfg!(debug_assertions) { 20.0 } else { 9.0 };
     assert!(
-        ratio < 9.0,
+        ratio < bound,
         "4x the blocks took {ratio:.1}x as long to write ({a:?} → {b:?})"
     );
 }

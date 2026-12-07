@@ -235,3 +235,80 @@ impl CadDocument {
         reports
     }
 }
+
+/// AWE (T581): `true` when the source bytes of an unlisted record of fixed
+/// type `type_code` filed in `source` are also a valid record of a `target`
+/// file, so a save to `target` can write them back unchanged.
+///
+/// Such records (a symbol-table record its control does not list and AWE
+/// cannot decode, an AcDbFontTableRecord) are only kept as bytes. The same
+/// version always takes them. Of the other versions only R2013 (AC1027) and
+/// R2018 (AC1032) file every fixed-type record alike: same record framing
+/// (size, handle-stream size, object type), same common object data (the
+/// R2013+ data-store bit) and the same table-record fields (the readers and
+/// writers have no R2018 branch for them). Every other pair differs in the
+/// framing or the common data, so the bytes are left out there. Class-based
+/// type codes (500 and up) depend on the class table and are never moved.
+pub(crate) fn unlisted_raw_record_portable(
+    type_code: i16,
+    source: DxfVersion,
+    target: DxfVersion,
+) -> bool {
+    if source == target {
+        return true;
+    }
+    let r2013_layout = |version| matches!(version, DxfVersion::AC1027 | DxfVersion::AC1032);
+    (0..500).contains(&type_code) && r2013_layout(source) && r2013_layout(target)
+}
+
+/// AWE (T581): the record class an unlisted raw record of fixed type
+/// `type_code` belongs to, as the DXF reference names the subclass, or
+/// `DWG_OBJ_<code>` for another type.
+pub(crate) fn unlisted_raw_record_class(type_code: i16) -> String {
+    use crate::io::dwg::dwg_stream_readers::object_reader::common as types;
+    match type_code {
+        types::OBJ_FONT_TABLE_RECORD => "AcDbFontTableRecord",
+        types::OBJ_BLOCK_HEADER => "AcDbBlockTableRecord",
+        types::OBJ_LAYER => "AcDbLayerTableRecord",
+        types::OBJ_STYLE => "AcDbTextStyleTableRecord",
+        types::OBJ_LTYPE => "AcDbLinetypeTableRecord",
+        types::OBJ_VIEW => "AcDbViewTableRecord",
+        types::OBJ_UCS => "AcDbUCSTableRecord",
+        types::OBJ_VPORT => "AcDbViewportTableRecord",
+        types::OBJ_APPID => "AcDbRegAppTableRecord",
+        types::OBJ_DIMSTYLE => "AcDbDimStyleTableRecord",
+        _ => return format!("DWG_OBJ_{type_code}"),
+    }
+    .to_string()
+}
+
+impl CadDocument {
+    /// AWE (T581): the unlisted records the reader kept only as source bytes
+    /// (see [`is_unlisted_record`](Self::is_unlisted_record): symbol-table
+    /// records their control does not list and that do not decode, the
+    /// AcDbFontTableRecord records of [`font_table_records`](Self::font_table_records))
+    /// that a DWG save to `target` leaves out, in handle order, each with its
+    /// record class (`AcDbLayerTableRecord`, `AcDbFontTableRecord`,
+    /// `DWG_OBJ_<code>`…).
+    ///
+    /// Empty for a save to the version the bytes were read from. A save to
+    /// another version keeps them only between R2013 and R2018, which file
+    /// these records alike; any other version change leaves them out, and a
+    /// host should report them before it saves.
+    pub fn unlisted_raw_records_dropped(&self, target: DxfVersion) -> Vec<(Handle, String)> {
+        let mut dropped: Vec<(Handle, String)> = self
+            .unlisted_records
+            .iter()
+            .filter(|handle| {
+                !self.objects.contains_key(handle) && !self.entity_index.contains_key(handle)
+            })
+            .filter_map(|handle| {
+                let (type_code, raw) = self.raw_records.get(&handle.value())?;
+                (!unlisted_raw_record_portable(*type_code, raw.version, target))
+                    .then(|| (*handle, unlisted_raw_record_class(*type_code)))
+            })
+            .collect();
+        dropped.sort_unstable_by_key(|(handle, _)| handle.value());
+        dropped
+    }
+}

@@ -1605,10 +1605,12 @@ impl DwgDocumentBuilder {
         });
         let eed_is_wide = self.obj_reader.version().r2007_plus();
         let mut cleared_default_vports = false;
-        // AWE (T575): linetype records imported from this file, so a second
-        // record of the same name is kept beside the first instead of
-        // replacing it.
-        let mut imported_linetypes: HashSet<u64> = HashSet::new();
+        // AWE (T575): names of the linetype records imported from this file,
+        // so a second record of the same name is kept beside the first
+        // instead of replacing it. AWE (T584): by name, not by the handle of
+        // the record the name finds: a default record may carry a handle the
+        // file gives another linetype.
+        let mut imported_linetypes: HashSet<String> = HashSet::new();
         if parsed_entries
             .iter()
             .any(|entry| matches!(entry, ParsedEntry::Layer(..)))
@@ -1834,11 +1836,17 @@ impl DwgDocumentBuilder {
                     // the reference application's AUDIT reports the duplicate
                     // name and keeps both); replacing dropped one of them on
                     // open and on every save.
+                    // AWE (T584): the defaults carry the handles a new
+                    // document allocates (Continuous, ByLayer, ByBlock in
+                    // turn). When the file gives one of those handles to
+                    // another of the three (T545 w0321 and 94 other WORK
+                    // drawings), the default looked imported, the file's
+                    // record was added beside it, two records shared one
+                    // handle, and a save renamed Continuous to ByBlock for
+                    // every layer using it.
                     let twin_from_file =
-                        document.line_types.get(&data.name).is_some_and(|existing| {
-                            imported_linetypes.contains(&existing.handle.value())
-                        });
-                    imported_linetypes.insert(*h);
+                        !imported_linetypes.insert(crate::tables::normalize_name(&data.name))
+                            && document.line_types.get(&data.name).is_some();
                     if twin_from_file {
                         document.line_types.add_allow_duplicate(lt);
                     } else {
@@ -4134,6 +4142,16 @@ impl DwgDocumentBuilder {
         // are assembled.
         Self::hydrate_block_markers(document);
         Self::number_paper_space_viewports(document);
+        if let Some(message) = rebuild_plot_style_dictionary(document, &handles) {
+            self.notifications
+                .notify(NotificationType::Warning, message.clone());
+            let mut diagnostic =
+                ReadDiagnostic::new("plot-style-dictionary-rebuilt", ReadStage::Objects, message);
+            diagnostic.section = Some("AcDb:AcDbObjects".to_string());
+            diagnostic.record_handle = Some(document.header.acad_plotstylename_dict_handle.value());
+            diagnostic.record_type = Some("AcDbDictionaryWithDefault".to_string());
+            push_read_diagnostic(&mut diagnostics, diagnostic);
+        }
         document.ensure_model_layout();
 
         // AWE (T566): keep the as-read image only of the object kinds whose
@@ -9349,6 +9367,112 @@ fn owned_list_without_dangling(list: &[u64], source_handles: &[u64]) -> Vec<u64>
         .copied()
         .filter(|&handle| handle == 0 || source_handles.binary_search(&handle).is_ok())
         .collect()
+}
+
+/// AWE (T590): rebuild an `ACAD_PLOTSTYLENAME` dictionary whose default
+/// entry (340) or items name objects the file does not hold, the way the
+/// reference application's RECOVER does ("Creating new ACAD_PLOTSTYLENAME
+/// dictionary"). Returns the diagnostic text when something was changed.
+///
+/// Observed on a real AC1032 drawing (E8 w0063): the dictionary (an
+/// AcDbDictionaryWithDefault) has no item and its default names a handle
+/// absent from the object map. The reference application refuses to open the
+/// drawing (and every save AWE made of it, which kept the dictionary as read)
+/// without RECOVER, whose log reports `eUnknownHandle` on this dictionary
+/// only; after RECOVER the drawing opens normally.
+///
+/// The repair keeps the dictionary's handle and its valid items, drops items
+/// whose target is gone, and gives it a valid default: the `Normal` item if
+/// it is a live object, else a new `Normal` placeholder. The placeholder
+/// takes the dangling default handle when no record of the file uses it (so
+/// layers whose plot style names that handle resolve again), else a fresh
+/// one. Pre-R2000 drawings have no such dictionary and are left alone.
+fn rebuild_plot_style_dictionary(
+    document: &mut CadDocument,
+    source_handles: &[u64],
+) -> Option<String> {
+    use crate::objects::{ObjectType, PlaceHolder};
+    use crate::types::DxfVersion;
+
+    if document.version < DxfVersion::AC1015 {
+        return None;
+    }
+    let root = document.header.named_objects_dict_handle;
+    let dictionary_handle = match document.objects.get(&root) {
+        Some(ObjectType::Dictionary(root_dictionary)) => root_dictionary
+            .get("ACAD_PLOTSTYLENAME")
+            .filter(|handle| !handle.is_null())?,
+        _ => return None,
+    };
+    let objects = &document.objects;
+    let live = |handle: Handle| !handle.is_null() && objects.contains_key(&handle);
+    let (dangling_items, default_handle, normal) = match objects.get(&dictionary_handle) {
+        Some(ObjectType::DictionaryWithDefault(dictionary)) => (
+            dictionary
+                .entries
+                .iter()
+                .filter(|(_, target)| !live(*target))
+                .count(),
+            dictionary.default_handle,
+            dictionary
+                .entries
+                .iter()
+                .find(|(name, target)| name.eq_ignore_ascii_case("Normal") && live(*target))
+                .map(|(_, target)| *target),
+        ),
+        _ => return None,
+    };
+    if dangling_items == 0 && live(default_handle) {
+        return None;
+    }
+
+    let new_default = match normal {
+        Some(handle) => handle,
+        None => {
+            let reusable = !default_handle.is_null()
+                && source_handles
+                    .binary_search(&default_handle.value())
+                    .is_err()
+                && !document.objects.contains_key(&default_handle)
+                && default_handle.value() < document.header.handle_seed;
+            let handle = if reusable {
+                default_handle
+            } else {
+                document.allocate_handle()
+            };
+            let mut placeholder = PlaceHolder::new();
+            placeholder.handle = handle;
+            placeholder.owner = dictionary_handle;
+            document
+                .objects
+                .insert(handle, ObjectType::PlaceHolder(placeholder));
+            handle
+        }
+    };
+    let objects_snapshot: HashSet<Handle> = document.objects.keys().copied().collect();
+    if let Some(ObjectType::DictionaryWithDefault(dictionary)) =
+        document.objects.get_mut(&dictionary_handle)
+    {
+        dictionary.entries.retain(|(name, target)| {
+            !target.is_null()
+                && objects_snapshot.contains(target)
+                && (normal.is_some() || !name.eq_ignore_ascii_case("Normal"))
+        });
+        if normal.is_none() {
+            dictionary
+                .entries
+                .insert(0, ("Normal".to_string(), new_default));
+        }
+        dictionary.default_handle = new_default;
+    }
+    document.header.acad_plotstylename_dict_handle = dictionary_handle;
+    Some(format!(
+        "Rebuilt the ACAD_PLOTSTYLENAME dictionary {:#X}: its default {:#X} and {} item(s) named missing objects; default is now Normal {:#X}",
+        dictionary_handle.value(),
+        default_handle.value(),
+        dangling_items,
+        new_default.value()
+    ))
 }
 
 /// DWG stores the spatial-filter transforms row-major (unlike DXF code 40,

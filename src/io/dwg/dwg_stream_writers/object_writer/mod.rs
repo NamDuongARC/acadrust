@@ -519,6 +519,18 @@ impl<'a> DwgObjectWriter<'a> {
         HashMap<i16, i32>,
         bool,
     ) {
+        // AWE (T581): phase times under `PERF`, as the section writers report.
+        let perf = std::env::var_os("PERF").is_some();
+        let mut phase = web_time::Instant::now();
+        let mut lap = |name: &str| {
+            if perf {
+                eprintln!(
+                    "[perf] dwg-write-objects phase={name} time={:.1}ms",
+                    phase.elapsed().as_secs_f64() * 1000.0
+                );
+                phase = web_time::Instant::now();
+            }
+        };
         // Compute model space extents for VPort view adjustment
         self.model_space_extents = self.compute_model_space_extents();
 
@@ -608,6 +620,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.write_vpent_hdr_control();
         }
 
+        lap("controls");
         // ── Table entries ───────────────────────────────────────
         self.write_layer_entries();
         self.write_text_style_entries();
@@ -621,14 +634,17 @@ impl<'a> DwgObjectWriter<'a> {
             self.write_vx_entries();
         }
 
+        lap("table-entries");
         // ── Block entities ──────────────────────────────────────
         self.write_block_entities();
+        lap("block-entities");
 
         // ── Drain object queue ──────────────────────────────────
         self.write_objects();
 
         // ── AWE (T276): unlisted records kept only as source bytes ──
         self.write_unlisted_raw_records();
+        lap("objects");
 
         (
             self.output,
@@ -2269,8 +2285,10 @@ impl<'a> DwgObjectWriter<'a> {
 
     /// AWE (T276): re-emit the records the reader could only keep as source
     /// bytes: table records their control does not list and that AWE cannot
-    /// decode (E8). They are written verbatim on a same-version save and left
-    /// out on a version change, which AutoCAD never noticed: nothing lists them.
+    /// decode (E8), AcDbFontTableRecord records (T575). They are written
+    /// verbatim on a same-version save and between R2013 and R2018, and left
+    /// out on any other version change (nothing lists them; T581: the host
+    /// reports them through `CadDocument::unlisted_raw_records_dropped`).
     fn write_unlisted_raw_records(&mut self) {
         let mut handles: Vec<Handle> = self
             .document
@@ -2280,10 +2298,17 @@ impl<'a> DwgObjectWriter<'a> {
             .collect();
         handles.sort_unstable_by_key(|handle| handle.value());
         for handle in handles {
-            let Some((_, raw)) = self.document.raw_records.get(&handle.value()) else {
+            let Some((type_code, raw)) = self.document.raw_records.get(&handle.value()) else {
                 continue;
             };
-            if self.raw_passthrough_compatible(Some(raw.version)) {
+            // AWE (T581): also kept between R2013 and R2018, which file these
+            // records alike; other version changes leave them out and
+            // `CadDocument::unlisted_raw_records_dropped` reports them.
+            if crate::io::dwg::raw_proxy::unlisted_raw_record_portable(
+                *type_code,
+                raw.version,
+                self.dxf_version,
+            ) {
                 let raw = raw.clone();
                 self.register_raw_object(handle, &raw.data, raw.handle_bits);
             }
