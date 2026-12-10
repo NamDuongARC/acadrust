@@ -52,6 +52,44 @@ fn split_proxy_text_data(binary: &[u8], text_data_bits: u32) -> (&[u8], &[u8]) {
     binary.split_at(binary.len() - text_len)
 }
 
+/// AWE (T610/D11): main data and string stream of a proxy body, from any of the layouts:
+///
+/// - the reference application's R2007+ DXF: string stream in `311*` (`text`);
+/// - its R2000/R2004 DXF of an R2007+ body (data format 27 and up, no 96/162): one run of
+///   main data, string stream, size and flag (`io::dxf::proxy_strings`);
+/// - older acadrust output: string stream bytes appended to the main data (96/162 given).
+fn proxy_payloads(
+    binary: &[u8],
+    object_data_bits: u32,
+    text: &[u8],
+    text_data_bits: u32,
+    text_size_seen: bool,
+    dwg_version: i32,
+) -> (crate::objects::ProxyPayload, crate::objects::ProxyPayload) {
+    use crate::objects::ProxyPayload;
+    if !text.is_empty() {
+        return (
+            ProxyPayload::from_bits(binary, object_data_bits),
+            ProxyPayload::from_bits(text, text_data_bits),
+        );
+    }
+    if !text_size_seen && dwg_version >= 27 {
+        if let Some((main, main_bits, text, text_bits)) =
+            crate::io::dxf::proxy_strings::split_inline(binary, object_data_bits)
+        {
+            return (
+                ProxyPayload::from_bits(&main, main_bits),
+                ProxyPayload::from_bits(&text, text_bits),
+            );
+        }
+    }
+    let (data, text) = split_proxy_text_data(binary, text_data_bits);
+    (
+        ProxyPayload::from_bits(data, object_data_bits),
+        ProxyPayload::from_bits(text, text_data_bits),
+    )
+}
+
 fn append_hex_bytes(target: &mut Vec<u8>, value: &str) {
     let bytes = value.trim().as_bytes();
     let mut index = 0;
@@ -990,6 +1028,22 @@ fn dynamic_block_cpp_name(name: &str) -> &'static str {
         "BLOCKPROPERTIESTABLEGRIP" => "AcDbBlockPropertiesTableGrip",
         _ => "AcDbObject",
     }
+}
+
+/// AWE (T610/D1): subclass markers of dynamic-block objects, with the reference application's
+/// "LookUp" spelling folded onto the names the readers look up.
+fn canonical_dynamic_subclass(marker: &str) -> String {
+    let marker = marker.trim();
+    for name in [
+        "AcDbBlockLookupParameter",
+        "AcDbBlockLookupGrip",
+        "AcDbBlockLookupAction",
+    ] {
+        if marker.eq_ignore_ascii_case(name) {
+            return name.to_string();
+        }
+    }
+    marker.to_string()
 }
 
 #[derive(Default)]
@@ -4386,7 +4440,9 @@ impl<'a> SectionReader<'a> {
                     object.owner = parse_dxf_handle(&pair.value_string);
                     owner_seen = true;
                 }
-                100 => section = pair.value_string.clone(),
+                // AWE (T610/D1): the reference application spells the lookup subclasses
+                // "AcDbBlockLookUp…"; older acadrust output "AcDbBlockLookup…". Read both.
+                100 => section = canonical_dynamic_subclass(&pair.value_string),
                 _ => fields
                     .sections
                     .entry(section.clone())
@@ -5334,7 +5390,11 @@ impl<'a> SectionReader<'a> {
         Ok(object)
     }
 
-    fn read_object_context_data_dxf(&mut self, dxf_name: &str) -> Result<ObjectContextData> {
+    fn read_object_context_data_dxf(
+        &mut self,
+        dxf_name: &str,
+        document: &CadDocument,
+    ) -> Result<ObjectContextData> {
         let mut handle = Handle::NULL;
         let mut owner_handle = Handle::NULL;
         let mut reactors = Vec::new();
@@ -5468,7 +5528,15 @@ impl<'a> SectionReader<'a> {
             | "ACDB_RADIMLGOBJECTCONTEXTDATA_CLASS"
             | "ACDB_ORDDIMOBJECTCONTEXTDATA_CLASS" => {
                 let section = "AcDbDimensionObjectContextData";
-                let block = fields.handle(section, 2);
+                // AWE (T610b): the reference application names the block (`*D19`); older
+                // acadrust output wrote its handle.
+                let block_value = fields.string(section, 2);
+                let block_value = block_value.trim();
+                let block = document
+                    .block_records
+                    .get(block_value)
+                    .map(|record| record.handle)
+                    .unwrap_or_else(|| parse_dxf_handle(block_value));
                 let b293 = fields.bool(section, 293);
                 let def_pt = fields.point2(section, 10);
                 let is_def_textloc = fields.bool(section, 294);
@@ -7133,7 +7201,7 @@ impl<'a> SectionReader<'a> {
                             }
                         }
                         name if is_object_context_name(name) => {
-                            let object = self.read_object_context_data_dxf(name)?;
+                            let object = self.read_object_context_data_dxf(name, document)?;
                             if !object.scale.is_null() {
                                 document.context_scales.insert(object.handle, object.scale);
                             }
@@ -8834,7 +8902,13 @@ impl<'a> SectionReader<'a> {
                 }
                 90 => match &mut obj.data {
                     DataObjectData::LayerIndex(value) => {
-                        if !layer_header_seen {
+                        // AWE (T610/D3): only older acadrust output has a leading `90 0` before
+                        // the first entry; the reference application writes `8`, `360`, `90`
+                        // per layer and nothing before them.
+                        if !layer_header_seen
+                            && value.entries.is_empty()
+                            && pending_layer_name.is_none()
+                        {
                             layer_header_seen = true;
                         } else if pending_layer_name.is_none() {
                             if let Some(entry) = value.entries.last_mut() {
@@ -12160,6 +12234,8 @@ impl<'a> SectionReader<'a> {
         let mut group = String::new();
         let mut owner_seen = false;
         let mut binary = Vec::new();
+        let mut text_binary = Vec::new();
+        let mut text_size_seen = false;
         let mut object_data_bits = 0u32;
         let mut text_data_bits = 0u32;
         while let Some(pair) = self.reader.read_pair()? {
@@ -12212,23 +12288,31 @@ impl<'a> SectionReader<'a> {
                 // R2007+ string-stream size in bits: 96 in R2007, 162 from R2010.
                 96 | 162 => {
                     text_data_bits = pair.as_int().unwrap_or(0).max(0) as u32;
+                    text_size_seen = true;
                 }
                 310 => append_hex_bytes(&mut binary, &pair.value_string),
+                // AWE (T610/D11): the string stream, after 162.
+                311 => append_hex_bytes(&mut text_binary, &pair.value_string),
                 _ => {}
             }
             if group == "}" {
                 group.clear();
             }
         }
-        let (data, text) = split_proxy_text_data(&binary, text_data_bits);
-        object.payload = crate::objects::ProxyPayload::from_bits(data, object_data_bits);
-        object.text_payload = crate::objects::ProxyPayload::from_bits(text, text_data_bits);
         if object.dwg_version == 0 && object.maintenance_version == 0 {
             object.dwg_version = object.version & 0xffff;
             object.maintenance_version = object.version >> 16;
         } else {
             object.version = (object.maintenance_version << 16) | (object.dwg_version & 0xffff);
         }
+        (object.payload, object.text_payload) = proxy_payloads(
+            &binary,
+            object_data_bits,
+            &text_binary,
+            text_data_bits,
+            text_size_seen,
+            object.dwg_version,
+        );
         Ok(object)
     }
 
@@ -15141,6 +15225,8 @@ impl<'a> SectionReader<'a> {
         let mut proxy_data_size = 0usize;
         let mut object_data_bits = 0u32;
         let mut text_data_bits = 0u32;
+        let mut text_size_seen = false;
+        let mut text_data = Vec::new();
         let mut proxy_data = Vec::new();
         let mut object_data = Vec::new();
         let mut object_ids = Vec::new();
@@ -15175,6 +15261,7 @@ impl<'a> SectionReader<'a> {
                 // R2007+ string-stream size in bits: 96 in R2007, 162 from R2010.
                 96 | 162 => {
                     text_data_bits = pair.as_int().unwrap_or(0).max(0) as u32;
+                    text_size_seen = true;
                     reading_object_data = true;
                 }
                 // Data size in bits: 93 up to R2007, 161 (64-bit) from R2010.
@@ -15182,6 +15269,8 @@ impl<'a> SectionReader<'a> {
                     object_data_bits = pair.as_int().unwrap_or(0).max(0) as u32;
                     reading_object_data = true;
                 }
+                // AWE (T610/D11): the string stream, after 162.
+                311 => append_hex_bytes(&mut text_data, &pair.value_string),
                 310..=319 => {
                     if reading_object_data
                         || (proxy_data_size > 0 && proxy_data.len() >= proxy_data_size)
@@ -15221,9 +15310,14 @@ impl<'a> SectionReader<'a> {
         } else {
             version = (maintenance_version << 16) | (dwg_version & 0xffff);
         }
-        let (data, text) = split_proxy_text_data(&object_data, text_data_bits);
-        let payload = crate::objects::ProxyPayload::from_bits(data, object_data_bits);
-        let text_payload = crate::objects::ProxyPayload::from_bits(text, text_data_bits);
+        let (payload, text_payload) = proxy_payloads(
+            &object_data,
+            object_data_bits,
+            &text_data,
+            text_data_bits,
+            text_size_seen,
+            dwg_version,
+        );
         if let Some(envelope) =
             crate::objects::semantic_property::decode_registered_class_envelope(&payload)
         {
@@ -17094,6 +17188,8 @@ impl<'a> SectionReader<'a> {
                     }
                 }
                 2 => shape.shape_name = pair.value_string.clone(),
+                // AWE (T610/D5): an unnamed shape carries its number instead.
+                70 => shape.shape_number = pair.as_i16().map(i32::from).unwrap_or(0),
                 10 | 20 | 30 => {
                     insertion_point.add_coordinate(&pair);
                 }

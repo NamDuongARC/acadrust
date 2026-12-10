@@ -219,6 +219,87 @@ impl SortEntitiesTable {
         sorted
     }
 
+    /// AWE (T618): the entries a save writes, in table order: an entry whose
+    /// sort handle an earlier entry already uses is left out.
+    ///
+    /// A sort handle is the table's key. Observed on a real AC1018 drawing
+    /// (WORK w0085): the `*Model_Space` table gives three sort handles to two
+    /// entities each. The reference application's AUDIT of the source reports
+    /// `eDuplicateKey` (4 lines); written back unchanged as R2018 it reports
+    /// 6. The reference application's own R2018 save of the source drops those
+    /// entries (AUDIT 4), and so does writing only the first entry of each key
+    /// (AUDIT 4). The entities left out keep their own handle as draw-order
+    /// key, as every entity the table does not name.
+    pub fn entries_for_save(&self) -> Vec<&SortEntsEntry> {
+        let mut keys = std::collections::HashSet::with_capacity(self.entries.len());
+        self.entries
+            .iter()
+            .filter(|entry| keys.insert(entry.sort_handle.value()))
+            .collect()
+    }
+
+    /// AWE (T623): [`entries_for_save`](Self::entries_for_save) without the
+    /// entries the reference application drops when it saves: an entry whose
+    /// entity is not in the drawing (`exists` is false for it, as for a null
+    /// handle), and an entry whose sort handle is the entity's own handle (the
+    /// draw-order key every entity the table does not name already has).
+    ///
+    /// The caller decides what `exists` means: the DWG writer accepts only an
+    /// entity of the table's own block.
+    ///
+    /// Observed on WORK w0085 (AC1018): the `*Model_Space` table has 4 244
+    /// entries; 2 are keyed by their own entity and 1 640 name no entity of
+    /// model space (368 no entity at all, 1 272 entities of other blocks). The
+    /// reference application's own R2018 save keeps the other 2 602 entries,
+    /// in the same order, and its AUDIT reports 4 errors as for the source;
+    /// AWE's R2018 DWG with all of them reports 6, and still 6 with only the
+    /// 370 missing or self-keyed entries left out.
+    pub fn entries_for_save_in(&self, exists: impl Fn(Handle) -> bool) -> Vec<&SortEntsEntry> {
+        self.entries_for_save()
+            .into_iter()
+            .filter(|entry| {
+                !entry.entity_handle.is_null()
+                    && entry.entity_handle != entry.sort_handle
+                    && exists(entry.entity_handle)
+            })
+            .collect()
+    }
+
+    /// AWE (T623): the entries a save writes for `document`:
+    /// [`entries_for_save_in`](Self::entries_for_save_in), an entity counting
+    /// only when it is in the entity list of the table's block record and
+    /// `also` accepts it. A block whose record is missing or lists no entity
+    /// falls back to the entity's owner handle.
+    ///
+    /// WORK w0085: 1 272 entries of the `*Model_Space` table name entities
+    /// whose owner is model space but which its entity list does not hold.
+    /// The reference application's own R2018 save leaves them out; AWE's
+    /// R2018 DWG with them (build `728cfc4a`, owner check only) still reported
+    /// AUDIT 6 against 4.
+    pub(crate) fn entries_to_write<'s>(
+        &'s self,
+        document: &crate::document::CadDocument,
+        also: impl Fn(Handle) -> bool,
+    ) -> Vec<&'s SortEntsEntry> {
+        let block = self.block_owner_handle;
+        let listed: Option<std::collections::HashSet<Handle>> = document
+            .block_records
+            .iter()
+            .find(|record| !block.is_null() && record.handle == block)
+            .filter(|record| !record.entity_handles.is_empty())
+            .map(|record| record.entity_handles.iter().copied().collect());
+        self.entries_for_save_in(|h| {
+            also(h)
+                && document.get_entity(h).is_some_and(|entity| match &listed {
+                    Some(listed) => listed.contains(&h),
+                    None => {
+                        let owner = entity.common().owner_handle;
+                        block.is_null() || owner.is_null() || owner == block
+                    }
+                })
+        })
+    }
+
     /// Clears all entries from the table.
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -555,6 +636,43 @@ mod tests {
         assert!(table.contains(Handle::new(0x101)));
         assert!(table.contains(Handle::new(0x102)));
         assert!(!table.contains(Handle::new(0x100)));
+    }
+
+    #[test]
+    fn entries_for_save_keep_the_first_entry_of_each_sort_handle() {
+        let mut table = SortEntitiesTable::new();
+        table.add_entry(Handle::new(0x100), Handle::new(0x200));
+        table.add_entry(Handle::new(0x200), Handle::new(0x200));
+        table.add_entry(Handle::new(0x101), Handle::new(0x101));
+        table.add_entry(Handle::new(0x102), Handle::new(0x101));
+        table.add_entry(Handle::new(0x103), Handle::new(0x50));
+        let kept: Vec<(u64, u64)> = table
+            .entries_for_save()
+            .iter()
+            .map(|e| (e.entity_handle.value(), e.sort_handle.value()))
+            .collect();
+        assert_eq!(kept, vec![(0x100, 0x200), (0x101, 0x101), (0x103, 0x50)]);
+        // The table itself is unchanged.
+        assert_eq!(table.len(), 5);
+    }
+
+    #[test]
+    fn entries_for_save_in_drop_missing_and_self_keyed_entities() {
+        let mut table = SortEntitiesTable::new();
+        table.add_entry(Handle::new(0x100), Handle::new(0x200));
+        table.add_entry(Handle::new(0x101), Handle::new(0x101)); // own handle
+        table.add_entry(Handle::new(0x900), Handle::new(0x102)); // no such entity
+        table.add_entry(Handle::new(0x103), Handle::new(0x200)); // key used above
+        table.add_entry(Handle::NULL, Handle::new(0x104));
+        table.add_entry(Handle::new(0x105), Handle::new(0x50));
+        let live = |h: Handle| (0x100..0x200).contains(&h.value());
+        let kept: Vec<(u64, u64)> = table
+            .entries_for_save_in(live)
+            .iter()
+            .map(|e| (e.entity_handle.value(), e.sort_handle.value()))
+            .collect();
+        assert_eq!(kept, vec![(0x100, 0x200), (0x105, 0x50)]);
+        assert_eq!(table.len(), 6);
     }
 
     #[test]

@@ -80,6 +80,10 @@ impl DwgWriter {
         crate::io::dwg::roundtrip_eed::prepare_for_save(&mut prepared);
         prepare_book_colors(&mut prepared)?;
         prepare_pre_r2000_upgrade(&mut prepared);
+        // AWE (T610): no hatch view context data before R2007.
+        prepare_pre_r2007_hatch_views(&mut prepared);
+        // AWE (T618): a block's second sort table.
+        prepare_superseded_sort_tables(&mut prepared);
         // AWE (T293): an R2013+ associative network written in the pre-R2013
         // layout (parameters back on the action body).
         crate::io::dwg::assoc_downgrade::prepare_for_save(&mut prepared);
@@ -342,6 +346,107 @@ fn validate_unknown_records(document: &CadDocument) -> Result<()> {
     Ok(())
 }
 
+/// AWE (T610): the `ACDB_HATCHVIEWCONTEXTDATA_CLASS` objects of a document saved as `target`
+/// before R2007. The reference application leaves them out of such a save, with the
+/// `*A…` entries of the annotation-scale dictionaries that list them; kept, its RECOVER of
+/// the file drops each one (`eWrongObjectType`; WORK w0147, 2018 → 2004).
+pub(crate) fn pre_r2007_hatch_views(
+    document: &CadDocument,
+    target: DxfVersion,
+) -> std::collections::HashSet<Handle> {
+    use crate::objects::{ObjectContextKind, ObjectType};
+    if target >= DxfVersion::AC1021 {
+        return std::collections::HashSet::new();
+    }
+    document
+        .objects
+        .iter()
+        .filter(|(_, object)| {
+            matches!(object, ObjectType::ObjectContextData(data)
+                if matches!(data.kind, ObjectContextKind::HatchView(_)))
+        })
+        .map(|(handle, _)| *handle)
+        .collect()
+}
+
+/// AWE (T610): leave [`pre_r2007_hatch_views`] out of an R2004-or-earlier DWG save, with the
+/// dictionary entries and reactors naming them.
+fn prepare_pre_r2007_hatch_views(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    use crate::objects::ObjectType;
+    let target = document.version;
+    let views = pre_r2007_hatch_views(document, target);
+    if views.is_empty() {
+        return;
+    }
+    let document = document.to_mut();
+    for handle in &views {
+        document.objects.remove(handle);
+    }
+    for object in document.objects.values_mut() {
+        if let ObjectType::Dictionary(dictionary) = object {
+            dictionary
+                .entries
+                .retain(|(_, handle)| !views.contains(handle));
+        }
+    }
+    for reactors in document.reactors_by_handle.values_mut() {
+        reactors.retain(|handle| !views.contains(handle));
+    }
+}
+
+/// AWE (T618): sort tables (`SORTENTSTABLE`) a save leaves out: a table whose owner dictionary
+/// names another sort table under `ACAD_SORTENTS`, so the block it sorts has two.
+///
+/// Observed on a real AC1027 drawing (WORK w0611, E8): `*Model_Space` has the table its
+/// extension dictionary names and a second one owned by the same dictionary but not in it
+/// (its first entry names a null entity, the others map each entity to itself); another block
+/// has an empty one of the same kind. Saved with both, the reference application opens the
+/// drawing and its AUDIT reports `AcDbSortentsTable … eDuplicateKey` (DWG 12 lines, DXF 9).
+/// Without the unnamed tables its AUDIT is 0, as after its RECOVER of the source.
+pub(crate) fn superseded_sort_tables(document: &CadDocument) -> std::collections::HashSet<Handle> {
+    use crate::objects::{ObjectType, SortEntitiesTable};
+    document
+        .objects
+        .iter()
+        .filter_map(|(handle, object)| {
+            let ObjectType::SortEntitiesTable(table) = object else {
+                return None;
+            };
+            let Some(ObjectType::Dictionary(owner)) = document.objects.get(&table.owner_handle)
+            else {
+                return None;
+            };
+            let named = owner
+                .entries
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(SortEntitiesTable::DICTIONARY_KEY))
+                .map(|(_, named)| *named)?;
+            let superseded = named != *handle
+                && matches!(
+                    document.objects.get(&named),
+                    Some(ObjectType::SortEntitiesTable(_))
+                );
+            superseded.then_some(*handle)
+        })
+        .collect()
+}
+
+/// AWE (T618): leave [`superseded_sort_tables`] out of a DWG save, with the reactors naming
+/// them (no dictionary entry names them).
+fn prepare_superseded_sort_tables(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    let tables = superseded_sort_tables(document);
+    if tables.is_empty() {
+        return;
+    }
+    let document = document.to_mut();
+    for handle in &tables {
+        document.objects.remove(handle);
+    }
+    for reactors in document.reactors_by_handle.values_mut() {
+        reactors.retain(|handle| !tables.contains(handle));
+    }
+}
+
 /// AWE (T275/E1a): complete the R2000 database objects an R13/R14 source
 /// never had, when it is saved as R2000 or later.
 ///
@@ -359,12 +464,23 @@ fn validate_unknown_records(document: &CadDocument) -> Result<()> {
 ///
 /// Documents from R2000+ or from DXF are left as they are.
 pub(crate) fn prepare_pre_r2000_upgrade(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    let target = document.version;
+    prepare_pre_r2000_upgrade_to(document, target);
+}
+
+/// [`prepare_pre_r2000_upgrade`] for an explicit target version. AWE (T610/D8): the DXF
+/// writer runs it with the version it emits; the reference application refuses an R2000+
+/// DXF whose LAYER has no plot style (`390`): "Did not receive PlotStyleName".
+pub(crate) fn prepare_pre_r2000_upgrade_to(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    target: DxfVersion,
+) {
     use crate::objects::{Dictionary, DictionaryWithDefault, Layout, ObjectType, PlaceHolder};
     let from_pre_r2000 = matches!(
         document.dwg_source_version,
         Some(DxfVersion::AC1012 | DxfVersion::AC1014)
     );
-    if !from_pre_r2000 || document.version < DxfVersion::AC1015 {
+    if !from_pre_r2000 || target < DxfVersion::AC1015 {
         return;
     }
     let root = document.header.named_objects_dict_handle;
@@ -2040,10 +2156,9 @@ fn prepare_header(
     {
         let is_default_name = h.current_text_style_name.eq_ignore_ascii_case("Standard");
         let handle_is_valid_custom = !h.current_text_style_handle.is_null()
-            && document
-                .text_styles
-                .iter()
-                .any(|t| t.handle == h.current_text_style_handle && !t.name.eq_ignore_ascii_case("Standard"));
+            && document.text_styles.iter().any(|t| {
+                t.handle == h.current_text_style_handle && !t.name.eq_ignore_ascii_case("Standard")
+            });
         if !is_default_name || !handle_is_valid_custom {
             h.current_text_style_handle = s.handle;
         }
@@ -2055,10 +2170,9 @@ fn prepare_header(
     {
         let is_default_name = h.current_dimstyle_name.eq_ignore_ascii_case("Standard");
         let handle_is_valid_custom = !h.current_dimstyle_handle.is_null()
-            && document
-                .dim_styles
-                .iter()
-                .any(|d| d.handle == h.current_dimstyle_handle && !d.name.eq_ignore_ascii_case("Standard"));
+            && document.dim_styles.iter().any(|d| {
+                d.handle == h.current_dimstyle_handle && !d.name.eq_ignore_ascii_case("Standard")
+            });
         if !is_default_name || !handle_is_valid_custom {
             h.current_dimstyle_handle = s.handle;
         }
@@ -2606,6 +2720,138 @@ fn write_ac18<W: Write + Seek>(
 //  AC21 format (R2007) — RS-encoded pages with LZ77 AC21 compression
 // ════════════════════════════════════════════════════════════════════════════
 
+/// AWE (T610c): page layouts of an AC1021 save. By default `AcDb:AcDbObjects`
+/// pages end where an object starts (see `ac21_diagnostic_layout`); the
+/// environment can ask for variants, to have the reference application open
+/// them (WORK w0533, T601/T610c):
+///
+/// - `AWE_AC21_OBJECTS_PAGES=fixed:<n>`: `AcDb:AcDbObjects` pages of `n` bytes
+///   (`fixed:63488` is the layout before T610c);
+/// - `AWE_AC21_OBJECTS_PAGES=objects:<n>`: pages of at most `n` bytes that end
+///   where an object starts (the default with 63 488);
+/// - `AWE_AC21_HANDLES_ONE_PAGE=1`: `AcDb:Handles` in one page, as the
+///   reference application writes it (63 669 bytes in one page for w0533);
+/// - `AWE_AC21_NO_LZ77=1`: data pages stored without LZ77.
+///
+/// Read by `Ac21Layout::from_env`; tests set the layout directly.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Ac21Layout {
+    /// `("fixed" | "objects", size)` for `AcDb:AcDbObjects`.
+    pub objects: Option<(String, usize)>,
+    pub handles_one_page: bool,
+    pub no_lz77: bool,
+}
+
+thread_local! {
+    /// AWE (T610c): a layout tests set for the saves of their own thread.
+    static AC21_LAYOUT_OVERRIDE: std::cell::RefCell<Option<Ac21Layout>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl Ac21Layout {
+    /// The layout of the next AC1021 save on this thread: a test's override,
+    /// else the environment.
+    pub(crate) fn current() -> Self {
+        AC21_LAYOUT_OVERRIDE
+            .with(|layout| layout.borrow().clone())
+            .unwrap_or_else(Self::from_env)
+    }
+
+    /// Run `f` with `layout` as this thread's AC1021 save layout.
+    #[cfg(test)]
+    pub(crate) fn with<T>(layout: Self, f: impl FnOnce() -> T) -> T {
+        AC21_LAYOUT_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(layout));
+        let result = f();
+        AC21_LAYOUT_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        result
+    }
+
+    pub(crate) fn from_env() -> Self {
+        let objects = std::env::var("AWE_AC21_OBJECTS_PAGES")
+            .ok()
+            .and_then(|spec| {
+                let (mode, size) = spec.split_once(':').unwrap_or(("fixed", spec.as_str()));
+                let size = size.trim().parse::<usize>().ok().filter(|size| *size > 0)?;
+                Some((mode.trim().to_string(), size))
+            });
+        Self {
+            objects,
+            handles_one_page: std::env::var_os("AWE_AC21_HANDLES_ONE_PAGE").is_some(),
+            no_lz77: std::env::var_os("AWE_AC21_NO_LZ77").is_some(),
+        }
+    }
+}
+
+fn ac21_diagnostic_layout(
+    fhw: &mut DwgFileHeaderWriterAC21,
+    obj_data: &[u8],
+    handle_map: &[(u64, u32)],
+    layout: &Ac21Layout,
+) {
+    if layout.no_lz77 {
+        fhw.skip_lz77 = true;
+    }
+    // AWE (T610c): by default the object pages end where an object starts, at
+    // most 0xF800 bytes each. Cut every 0xF800 bytes (`fixed:63488`, the old
+    // layout) WORK w0533's 2007 save crashed the reference application on
+    // open; cut at object starts it opens with AUDIT 0 at every page size
+    // tried (57 344 to 70 400), while fixed cuts crash at 63 488 and 65 536.
+    let (mode, size) = layout
+        .objects
+        .clone()
+        .unwrap_or_else(|| ("objects".to_string(), AC21_OBJECTS_PAGE_SIZE));
+    fhw.set_page_ends(
+        section_names::ACDB_OBJECTS,
+        ac21_page_ends(&mode, size, obj_data.len(), handle_map),
+    );
+    if layout.handles_one_page {
+        // One page: no cut before the end.
+        fhw.set_page_ends(section_names::HANDLES, Vec::new());
+    }
+}
+
+/// AWE (T610c): the largest `AcDb:AcDbObjects` page (the spec page size).
+pub(crate) const AC21_OBJECTS_PAGE_SIZE: usize = 0xF800;
+
+/// AWE (T610c): page ends of `len` bytes cut every `size` bytes (`fixed`), or
+/// at the last object start within each `size` bytes (`objects`).
+pub(crate) fn ac21_page_ends(
+    mode: &str,
+    size: usize,
+    len: usize,
+    handle_map: &[(u64, u32)],
+) -> Vec<usize> {
+    let mut ends = Vec::new();
+    if mode == "objects" {
+        let mut starts: Vec<usize> = handle_map.iter().map(|&(_, o)| o as usize).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut page_start = 0usize;
+        loop {
+            let limit = page_start + size;
+            if limit >= len {
+                break;
+            }
+            let cut = starts
+                .iter()
+                .rev()
+                .find(|&&s| s > page_start && s <= limit)
+                .copied()
+                .unwrap_or(limit);
+            ends.push(cut);
+            page_start = cut;
+        }
+    } else {
+        let mut end = size;
+        while end < len {
+            ends.push(end);
+            end += size;
+        }
+    }
+    ends.push(len);
+    ends
+}
+
 fn write_ac21<W: Write + Seek>(
     output: &mut W,
     document: &CadDocument,
@@ -2619,6 +2865,16 @@ fn write_ac21_impl<W: Write + Seek>(
     document: &CadDocument,
     version: DxfVersion,
     skip_lz77: bool,
+) -> Result<()> {
+    write_ac21_with_layout(output, document, version, skip_lz77, &Ac21Layout::current())
+}
+
+fn write_ac21_with_layout<W: Write + Seek>(
+    output: &mut W,
+    document: &CadDocument,
+    version: DxfVersion,
+    skip_lz77: bool,
+    layout: &Ac21Layout,
 ) -> Result<()> {
     // AC21 writer reserves 0x480 bytes at file start (0x80 metadata + 0x400 file header)
     let mut fhw = DwgFileHeaderWriterAC21::new(version, output)?;
@@ -2676,6 +2932,10 @@ fn write_ac21_impl<W: Write + Seek>(
     // RevHistory
     let rev_history_data = build_rev_history();
     fhw.add_section(output, section_names::REV_HISTORY, &rev_history_data)?;
+
+    // AWE (T610c): page layout knobs for the w0533 investigation (no effect
+    // unless set; see `ac21_diagnostic_layout`).
+    ac21_diagnostic_layout(&mut fhw, &obj_data, &handle_map_u32, layout);
 
     // AcDbObjects (pre-computed)
     fhw.add_section(output, section_names::ACDB_OBJECTS, &obj_data)?;
@@ -3486,16 +3746,21 @@ mod tests {
                 ..Default::default()
             },
         ));
-        doc.objects.insert(handle, ObjectType::DynamicBlock(history));
+        doc.objects
+            .insert(handle, ObjectType::DynamicBlock(history));
         let mut record = XRecord::named("T566");
         record.handle = doc.allocate_handle();
         record.owner = doc.header.named_objects_dict_handle;
-        doc.objects.insert(record.handle, ObjectType::XRecord(record));
+        doc.objects
+            .insert(record.handle, ObjectType::XRecord(record));
         let mut source =
             DwgReader::from_stream(Cursor::new(DwgWriter::write_to_vec(&doc).unwrap()))
                 .read()
                 .unwrap();
-        assert!(source.objects.len() > 2, "the drawing has its standard objects too");
+        assert!(
+            source.objects.len() > 2,
+            "the drawing has its standard objects too"
+        );
         assert_eq!(
             source.original_objects.keys().copied().collect::<Vec<_>>(),
             vec![handle],

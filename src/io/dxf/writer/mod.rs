@@ -286,6 +286,10 @@ impl<'a> DxfWriter<'a> {
             prepared.to_mut().assign_table_entry_handles();
         }
         crate::io::dwg::dwg_writer::prepare_active_viewport_elevation(&mut prepared);
+        // AWE (T610/D8): an R13/R14 drawing written as R2000+ DXF gets the plot style
+        // dictionary, its `Normal` placeholder (the plot style of every layer), the plot
+        // settings dictionary and paper-space layouts, as on a DWG save.
+        crate::io::dwg::dwg_writer::prepare_pre_r2000_upgrade_to(&mut prepared, output_version);
         self.write_prepared_dxf(writer, prepared.as_ref(), output_version)
     }
 

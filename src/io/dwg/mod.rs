@@ -63,6 +63,10 @@ mod read_t584;
 #[cfg(test)]
 mod read_t590;
 
+// AWE (T610c): AC1021 page layouts (w0533 investigation knobs).
+#[cfg(test)]
+mod write_t610c;
+
 #[cfg(test)]
 mod unwind_tests {
     #[test]

@@ -683,3 +683,124 @@ only; no vendor code or documentation. No customer drawing is in the tests.
 | `src/io/dxf/reader/section_reader.rs`, `src/io/dxf/writer/section_writer.rs` | WIPEOUT: the reader keeps the proxy graphics (92/160, 310) and drops one closing point of a polygonal boundary when it repeats the first; the writer now adds the closing point to every polygonal ring of three points or more, also one that already ends on its first point. | The reference application's DXF repeats the first point as the last (91 = 5 for four points, fixture `objects-ac1032.dxf`), its DWG does not, and the writer adds the point back (T126). The reader kept it, so each DXF round trip added a point, and dropped the graphics (WORK: 29 360 wipeouts in DXF 2018). Some DWG records of WORK drawings already end the ring on its first point (1 186 wipeouts, 199 drawings); the old writer wrote those unchanged, so the reader would have dropped a real point. |
 | `src/io/dxf/writer/section_writer.rs` | XDATA handles (1005) are dropped only when they name an object or entity of the document that this writer leaves out (new `omitted_handles`, built with the valid handles). Null handles and handles the source file already left unresolved are written as filed. | The writer dropped every 1005 not in the written set, which shifted the values after it: `AcDbBlockRepETag` (1070, 1071, 1005) of dynamic-block representations lost its handle on every DXF save (WORK: ELLIPSE, TEXT, ATTDEF, DIMENSION, LEADER and ARC in many drawings). |
 | `src/io/dxf/reader/section_reader.rs` | DIMSTYLE: DIMMZF and DIMALTMZF start at 100 when read from an R2010+ DXF, and stay 0 before R2010. | They have no DXF group; the reference application's DXF of the fixtures carries none, its R2010+ DWG holds 100, and the DWG record has no such field before R2010 (the DWG reader gives 0 there). The reader left 0 for every version, so every style read from an R2010+ DXF changed its sub-unit factors. |
+
+## T601 changes (DWG read and write: MLEADERSTYLE, associative bodies before R2013)
+
+Comments carry `AWE (T601)`. See `docs/qa/work-audit-t549.md` (section T601)
+in the AWE CAD repository. Found by having the reference CAD application open
+and AUDIT AWE saves of 120 real drawings, by comparing the DWG and the DXF it
+wrote of the same drawing (AWE-made fixtures `tests/fixtures/acad/leaders/`,
+`tests/fixtures/acad/arrays/`), and by its RECOVER log. Observed file contents
+and the public DXF reference only; no vendor code or documentation. No customer
+drawing is in the tests.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/dwg_stream_readers/object_reader/objects.rs`, `src/io/dwg/dwg_stream_writers/object_writer/objects.rs` | MLEADERSTYLE: the bit after the scale factor is `is_annotative` (DXF 296), the next one `property_changed` (DXF 295). Reader and writer swapped. | The reference application's DXF of the fixture has 296 = 1, 295 = 0 for its `Annotative` style; the DWG read gave the reverse. Reader and writer used the same (DXF) order, so DWG round trips hid it, but every style read from DWG reported the wrong annotative flag and a DWG → DXF save changed it. |
+| `src/io/dwg/dwg_document_builder.rs` | After reading objects, an MLEADERSTYLE with no name takes the key of the dictionary entry that holds it (as GROUP does). | The DWG record has no name field (the DXF group 3 is the description); every style read from DWG had an empty name. The DXF reader already names styles this way (T591). |
+| `src/io/dwg/assoc_downgrade.rs` | On an R13-R2010 save, every parameter-based action body (array, array-modify, surface, smart-center, and annotation before R2010) still at action-body version 2 is written at version 1, also one no planned action moves parameters to, among them a body whose action is not in the drawing. New `action_body`, `Plan::body_versions`. | A WORK drawing (2018) held two `ACDBASSOCARRAYACTIONBODY` whose action was not in the file (the reference application leaves them out of its DXF). Only bodies of downgraded actions went to version 1, so these stayed at 2; the reference application refused the 2004 save (`ErrorStatus=53`; RECOVER: `eDwgObjectImproperlyRead` on both). At version 1 it opens with the AUDIT of the original, and the bodies are kept. |
+
+## T610 changes (DXF write: records the reference application refuses; hatch view data before R2007)
+
+Comments carry `AWE (T610/Dn)`. See `docs/qa/work-audit-t549.md` (sections
+T600 and T610) in the AWE CAD repository. Found by having the reference CAD
+application read AWE's DXF saves of 30 real drawings (DXFIN discarded 12 of
+them) and by comparing with the DXF it writes of the same drawings and of
+proxy objects it writes itself. Observed file contents and the public DXF
+reference only; no vendor code or documentation. No customer drawing is in
+the tests (`crates/awe-dwg/tests/it/dxf_writer_t610.rs`).
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dxf/writer/section_writer.rs`, `src/io/dxf/reader/section_reader.rs` | D1: BLOCKLOOKUPPARAMETER writes the subclass `AcDbBlockLookUpParameter` and `303 304 94`; BLOCKLOOKUPGRIP `AcDbBlockLookUpGrip`. The reader folds the `LookUp` spelling onto the names it looks up (new `canonical_dynamic_subclass`). | DXFIN: "Class separator for class AcDbBlockLookUpParameter expected", drawing discarded (4 of 30 WORK drawings). The old reader would also lose 94/303/304 of the reference application's DXF. |
+| `src/io/dxf/writer/section_writer.rs`, `src/io/dxf/reader/section_reader/table_content.rs` | D2: `304 ACVALUE_END` after a table cell or data-map value only for R2007+ targets (new `write_acvalue_end`). The reader ends an R2004 value (no leading 93) at the first group outside the value body. | DXF 2004: "Premature end of object" in TABLECONTENT, drawing discarded. |
+| `src/io/dxf/writer/section_writer.rs`, `src/io/dxf/reader/section_reader.rs` | D3: LAYER_INDEX has no `90` before its `8 / 360 / 90` entries; the reader takes a leading 90 as the old header only before any entry. | "Layer Name (group code 8) expected". |
+| `src/io/dxf/writer/section_writer.rs` | D4, D6, D7: new `dxf_left_out_objects`: RAPIDRTRENDERSETTINGS, DGN line-style objects (`LSDEFINITION`, `LS*COMPONENT`) and a SPATIAL_FILTER without boundary points are not written; their handles leave the valid set, so dictionary entries, reactors and 1005 naming them go too. | RAPIDRTRENDERSETTINGS in its native form: drawing discarded (the reference application without the class writes a proxy; this writer has no encoder for its class data). DGN line styles: discarded; its own DXF has none. A filter with `70 0` and no `10` crashes DXFIN (access violation). |
+| `src/io/dxf/writer/section_writer.rs`, `src/io/dxf/reader/section_reader.rs` | D5: a SHAPE without a name writes `70 <shape number>` and no `2`; the reader reads 70 as the number. | `2 ""`: "Undefined shape", drawing discarded. |
+| `src/io/dwg/dwg_writer.rs`, `src/io/dxf/writer/mod.rs`, `src/io/dwg/dwg_stream_readers/object_reader/tables.rs` | D8: `prepare_pre_r2000_upgrade_to` (T275's R13/R14 upgrade, for an explicit target) also runs for R2000+ DXF: plot style dictionary with its `Normal` placeholder as every layer's plot style, plot settings dictionary, paper-space layouts. An R13/R14 layer reads lineweight Default (-3) instead of 0. | R14 drawing as DXF 2018/2004: "Error in LAYER Table / Did not receive PlotStyleName". The reference application writes `390` to a `Normal` placeholder and `370 -3`. |
+| `src/io/dxf/writer/section_writer.rs` | D10: VERTEX takes its POLYLINE's true color and color book name (`420`, `430`) besides `62` (new `write_vertex_color`); a 2D vertex read from DWG keeps its handle. | AUDIT "AcDb3dPolylineVertex: color != owner's" for every vertex of a true-color polyline (477 in one drawing). |
+| `src/io/dxf/proxy_strings.rs` (new), `src/io/dxf/writer/section_writer.rs`, `src/io/dxf/reader/section_reader.rs` | D11: an R2007+ proxy body writes its string stream as `311` right after `162`/`96` (R2007+ DXF), or, in R2000/R2004 DXF, inline after the main data with its 16-bit size and a flag bit as the R2007+ DWG record lays it out (one `0` bit when empty). Readers take all three layouts (old acadrust appended bytes included). Proxies kept from a DWG may now carry a body newer than the DXF. Proxy objects and entities read from the source are renumbered (`91`) by this DXF's CLASSES (new `proxy_class_numbers`). | The reference application erased every proxy written the old way (DXF 2018 of AEC drawings: AUDIT 469-481, 1 of 300 kept); in its own layout it keeps 300/300 with their classes, also from DXF 2004 with a 2018 body, and rebuilds VLO-VL. It looks a class up by 500 + position in the DXF's CLASSES. |
+| `src/io/dxf/writer/section_writer.rs` | D12: BLOCK writes one `8` (its own layer, `0` when that layer is not in the table); the extra `8 0` is gone, and `67` is not repeated. | Two layer groups per BLOCK. |
+| `src/io/dwg/dwg_writer.rs`, `src/io/dxf/writer/section_writer.rs` | New `pre_r2007_hatch_views` / `prepare_pre_r2007_hatch_views`: an R2004-or-earlier DWG or DXF save leaves out `ACDB_HATCHVIEWCONTEXTDATA_CLASS` objects with the dictionary entries and reactors naming them. | The reference application's own 2004 save leaves them out; kept, its RECOVER drops each (`eWrongObjectType`, WORK w0147 2018 → 2004). |
+| `tests/issue145.rs` | The proxy entity's class number is checked against the class's number in the DXF read back. | D11 renumbering. |
+
+D9 (T610b, DATALINK, "Premature end of object"): `src/io/dxf/writer/section_writer.rs`
+writes the entries as `94 <n>` and one `330` each, then the hard owner `360`,
+then an empty data map (`305 CUSTOMDATA`, `1 DATAMAP_BEGIN`, `90 0`,
+`309 DATAMAP_END`). Observed on the reference application's DXFOUT (2018 and
+2004) of DATALINK objects it built with `entmakex` in its console, with and
+without entries. The old writer put the entries inside the data map and the
+owner after it. An entry with text (none seen) keeps it as `304` after its
+handle; the reader already reads that layout.
+
+The R2007-R2013 DXF proxy
+layout with `311` follows the R2018 sample; only DXF 2018 and 2004 were
+observed.
+
+## T610b changes (DXF write: what the reference application refused after T610)
+
+Comments carry `AWE (T610b)`. Found by the reference application's console
+reading AWE's DXF saves of the same 30 WORK drawings again (build `a6af792e`),
+by hand-editing those saves to confirm each fix, and by comparing with the DXF
+it writes itself (`DXFOUT` of objects it built in its console). Observed file
+contents only. No customer drawing is in the tests.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dxf/writer/section_writer.rs` | D9 (above, T610 section). | |
+| `src/io/dxf/writer/section_writer.rs`, `src/io/dxf/reader/section_reader.rs` | Dimension context data (`ACDB_*DIMOBJECTCONTEXTDATA_CLASS`): group 2 is the dimension block's name (`*D19`), not its handle; a context whose block is not written (absent, or an orphan `*D` block left out since T72) is left out with its dictionary entry (new `dimension_contexts_without_block`). The reader looks the name up in the block table, and still takes a handle (older acadrust output). | DXFIN: "Invalid dimension block name", drawing discarded (WORK w0010 once D9 was fixed; an empty name is refused too). The reference application's DXF of the fixture `dims-ac1032` names the block. |
+| `src/io/dxf/writer/section_writer.rs` | Leader context data (`ACDB_LEADEROBJECTCONTEXTDATA_CLASS`) has no `AcDbLeaderObjectContextData` subclass marker; its groups follow `AcDbAnnotScaleObjectContextData`. The reader already read both. | DXFIN: "Missing DXF group code: 1", drawing discarded (w0010). The reference application's DXFOUT of an annotative LEADER has no such marker. With the three fixes by hand, w0010 opens (AUDIT only for the entries the hand edit left). |
+
+## T610c (AC1021 save: page layout knobs for the w0533 investigation)
+
+Comments carry `AWE (T610c)`. See `docs/qa/work-audit-t549.md` (section
+T610c). WORK w0533 saved as 2007 crashes the reference application; T601
+found it depends on where the object pages are cut. T610c checked the AWE
+save against the reference application's own 2007 save of the drawing with
+a throw-away reader (outside the repository): Reed-Solomon parity (the AWE
+encoder reproduces every parity block of the reference file), page checksums
+(the AWE algorithm reproduces every stored checksum, odd page sizes
+included), object CRCs, object map, and the R2007 string-stream framing of
+every object are all consistent. The reference file cuts `AcDb:AcDbObjects`
+into pages of varying size (56 320 to 70 400 bytes, each declaring its own
+size) and keeps `AcDb:Handles` in one page; AWE cuts every 0xF800 bytes.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/file_headers/file_header_ac21.rs` | `set_page_ends`: a section can be cut at given offsets; each such page declares its own size, as the reference application's pages do. Without it, sections are cut as before. | Needed to try the reference layout. |
+| `src/io/dwg/dwg_writer.rs` | `Ac21Layout` (environment `AWE_AC21_OBJECTS_PAGES=fixed:<n>` or `objects:<n>`, `AWE_AC21_HANDLES_ONE_PAGE`, `AWE_AC21_NO_LZ77`; a per-thread override for tests) applied to every AC1021 save. Unset, nothing changes. | Lets one build save the variants T601 made with a throw-away test (page size, cut at object starts, handle map in one page, no LZ77) from `awecad-cli`, for the reference application to open. |
+| `src/io/dwg/write_t610c.rs` (tests) | `fixed_and_object_page_ends`, `layouts_read_back_the_same_drawing` (4 000 lines, every layout reads back the same; pages follow the layout; the default cuts at object starts). | |
+| `src/io/dwg/dwg_writer.rs` | **Default since T610c:** `AcDb:AcDbObjects` pages of an AC1021 save end where an object starts, at most 0xF800 bytes each (`AC21_OBJECTS_PAGE_SIZE`); each page declares its own size. `AWE_AC21_OBJECTS_PAGES=fixed:63488` gives the old layout. | The reference application opened w0533's 2007 save (build `e90908e2` with the knobs) with AUDIT 0 when cut at object starts with pages of 57 344, 61 440, 62 464, 63 488, 65 536 and 70 400 bytes; cut every 63 488 or 65 536 bytes it crashed on open (as before), every 57 344, 61 440, 62 464, 70 400 or 31 744 it opened. The handle map in one page, or pages without LZ77, still crashed. |
+
+## T618 (open DWG/DXF items after T610: SORTENTS, VERTEX linetype, scattered list handles)
+
+Comments carry `AWE (T618)`. See `docs/qa/work-audit-t549.md` (section T618).
+Each item was located with the reference application (console, AUDIT) on
+hand-edited copies of AWE's saves of WORK drawings and, for SORTENTS, on the
+reference application's own 2018 save of the source. Observed file contents
+only. No customer drawing is in the tests (`crates/awe-dwg/tests/it/dwg_open_items_t618.rs`
+builds every case in memory).
+
+| File | Change | Why |
+|---|---|---|
+| `src/objects/sort_entities_table.rs` | New `entries_for_save`: the entries in table order, an entry whose sort handle an earlier one uses left out. The table itself is unchanged. Unit test `entries_for_save_keep_the_first_entry_of_each_sort_handle`. | WORK w0085 (AC1018): the `*Model_Space` table gives three sort handles to two entities each. AUDIT of the source: `eDuplicateKey` (4 lines); AWE's 2018 save: 6. The reference application's own 2018 save drops those entries (AUDIT 4); an AWE DXF keeping only the first entry of each key: 4. |
+| `src/io/dwg/dwg_stream_writers/object_writer/objects.rs`, `src/io/dxf/writer/section_writer.rs` | `SORTENTSTABLE` writes `entries_for_save`. | As above. |
+| `src/io/dwg/dwg_writer.rs` | New `superseded_sort_tables`: a sort table whose owner dictionary names another sort table under `ACAD_SORTENTS`. `prepare_superseded_sort_tables` leaves them out of a DWG save, with reactors naming them. | WORK w0611 (AC1027, E8): `*Model_Space` has the named table and a second one owned by the same extension dictionary but not in it (first entry a null entity, the rest identity pairs); another block has an empty one. AWE's saves: AUDIT `AcDbSortentsTable … eDuplicateKey` (DWG 12 lines, DXF 9). The DXF with the unnamed tables removed: AUDIT 0 (removing only the null entry: still 9). The reference application's RECOVER of the source ends with AUDIT 0 too. |
+| `src/io/dxf/writer/section_writer.rs` | `dxf_left_out_objects` also leaves out `superseded_sort_tables`. | As above. |
+| `src/io/dxf/writer/section_writer.rs` | `write_vertex_color` (VERTEX of 2D/3D polylines, polyface and mesh vertices) also writes the owner's linetype (`6`) when it has one. | WORK w0085 → DXF 2018: AUDIT `AcDb2dVertex: linetype != owner's` ×1 152. The reference application's DXFOUT of the same drawing writes `6` on each VERTEX, as on its POLYLINE. |
+| `src/io/dwg/dwg_document_builder.rs` | New `owned_list_dangling_runs` (runs of dangling handles followed by an entity). A strict read of a drawing in which some R2004+ owned-entity list has more than one such run reads every list with the recover rule (`owned_list_without_dangling`) and reports `owned-list-dangling-skipped` (warning) instead of `owned-list-truncated`. One run still ends the list (T565). Unit test `dangling_runs_count_the_breaks_followed_by_an_entity`. | E8 w0063: dangling handles scattered through 652 lists (`*Model_Space`: 533 handles, 18 in the map); the reference application opens it only through RECOVER, then counts 18 entities in model space. The strict read kept 4. w0085 (one run of 5) is opened normally by the reference application with the list cut (T565). Among 587 WORK drawings only these two have dangling list entries followed by entities. |
+| `src/io/dwg/dwg_reader.rs` | `owned-list-dangling-skipped` joins the kept-record diagnostics a failed strict read does not name as its cause. | As `owned-list-truncated` (T584). |
+
+## T623 (SORTENTS entries the reference application drops on save)
+
+Comments carry `AWE (T623)`. See `docs/qa/work-audit-t549.md` (section T623).
+Observed on WORK w0085 (AC1018) with the reference application's console:
+its own `SAVEAS 2018` of the source, read back and compared entry by entry
+with AWE's 2018 save. No customer drawing is in the tests
+(`crates/awe-dwg/tests/it/sortents_save_t623.rs` builds the case in memory).
+
+| File | Change | Why |
+|---|---|---|
+| `src/objects/sort_entities_table.rs` | New `entries_for_save_in(exists)`: `entries_for_save` without an entry whose entity is null or not in the drawing, or whose sort handle is its own entity handle. Unit test `entries_for_save_in_drop_missing_and_self_keyed_entities`. | w0085 `*Model_Space` table: 4 244 entries, 1 640 naming handles that are no entity, 2 keyed by their own entity. The reference application's 2018 save keeps the other 2 602, same order (AUDIT 4, as the source); AWE's 2018 DWG keeps all (AUDIT 6, two errors with no message line). A self-keyed entry is the default key: AWE's draw-order reader already ignores it. |
+| `src/objects/sort_entities_table.rs`, `src/io/dwg/dwg_stream_writers/object_writer/objects.rs` | New `entries_to_write(document, also)`: an entity counts only when the entity list of the table's block record holds it (owner handle when the record lists nothing). `SORTENTSTABLE` writes it. | As above. Build `348d2ea6` (existence only) and `728cfc4a` (owner handle) both left 3 874 entries, AUDIT 6: the 1 272 entities are owned by model space but its entity list does not hold them (unlisted, T581). Only the list matches the reference application's 2 602. |
+| `src/io/dxf/writer/section_writer.rs` | Same in DXF (`write_sort_entities_table` takes the document), also requiring the entity among the handles the file holds. | DXF already reported 4 (the DXF reader of the reference application ignores those entries); written the same way so both formats carry the same table. |

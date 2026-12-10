@@ -104,6 +104,9 @@ pub struct SectionWriter<'a, W: DxfStreamWriter> {
     /// AWE (T591): unknown objects read from DWG (no DXF groups) written as
     /// `ACAD_PROXY_OBJECT`, by handle (see `unknown_object_proxy`).
     unknown_object_proxies: HashMap<Handle, crate::objects::ProxyObject>,
+    /// AWE (T610/D11): class number of each class of the document (as a DWG
+    /// or DXF read numbered it) to its number in this DXF's CLASSES section.
+    proxy_class_numbers: HashMap<i32, i32>,
     /// AWE (T591): handles of objects and entities the document has but this
     /// writer leaves out; XDATA handles (1005) naming them are dropped.
     omitted_handles: HashSet<Handle>,
@@ -180,6 +183,69 @@ fn dxf_class_number(
         })
 }
 
+/// AWE (T610): objects the DXF writer leaves out, with every dictionary entry, reactor and
+/// XDATA handle naming them (they are dropped like other handles outside the written set).
+/// Each one makes the reference application discard the whole drawing, or crash, on DXFIN:
+///
+/// - D6: DGN line-style objects (`LSDEFINITION`, `LS*COMPONENT`). The reference application's
+///   own DXF of the same drawing has none of them.
+/// - D7: a `SPATIAL_FILTER` without boundary points (`70 0`, no `10`); DXFIN crashes on it.
+/// - D4: `RAPIDRTRENDERSETTINGS` written in its native form is refused ("in
+///   RAPIDRTRENDERSETTINGS"). The reference application, lacking the class, writes it as a
+///   proxy object; this writer has no class-data encoder for it, so it is left out (the active
+///   render preset falls back to the default when the DXF is read).
+///
+/// Also, before R2007, the hatch view context data the reference application leaves out of
+/// such a save (`crate::io::dwg::dwg_writer::pre_r2007_hatch_views`), and (T618) a block's
+/// second sort table (`crate::io::dwg::dwg_writer::superseded_sort_tables`).
+pub(crate) fn dxf_left_out_objects(document: &CadDocument, version: DxfVersion) -> HashSet<Handle> {
+    use crate::objects::ClassObjectData;
+    let mut left_out = crate::io::dwg::dwg_writer::pre_r2007_hatch_views(document, version);
+    // AWE (T618): a block's second sort table (DXFIN AUDIT `eDuplicateKey`, w0611).
+    left_out.extend(crate::io::dwg::dwg_writer::superseded_sort_tables(document));
+    left_out.extend(
+        document
+            .objects
+            .iter()
+            .filter(|(_, object)| match object {
+                ObjectType::DgnLineStyle(_) => true,
+                ObjectType::SpatialFilter(filter) => filter.boundary_points.is_empty(),
+                ObjectType::ClassObject(object) => {
+                    matches!(object.data, ClassObjectData::RapidRtRenderSettings(_))
+                }
+                _ => false,
+            })
+            .map(|(handle, _)| *handle),
+    );
+    left_out
+}
+
+/// AWE (T610b): dimension context data (`ACDB_*DIMOBJECTCONTEXTDATA_CLASS`) whose block record
+/// is not in the document or is left out of the DXF. The DXF names the block (group 2); with
+/// no block to name, the reference application discards the drawing ("Invalid dimension block
+/// name", also for an empty name). WORK w0010: 5 of 490 contexts name blocks the file lacks.
+pub(crate) fn dimension_contexts_without_block(
+    document: &CadDocument,
+    skipped: &HashSet<Handle>,
+) -> HashSet<Handle> {
+    use crate::objects::ObjectContextKind;
+    let blocks: HashSet<Handle> = document
+        .block_records
+        .iter()
+        .map(|record| record.handle())
+        .filter(|handle| !skipped.contains(handle))
+        .collect();
+    document
+        .objects
+        .iter()
+        .filter(|(_, object)| {
+            matches!(object, ObjectType::ObjectContextData(data)
+                if matches!(&data.kind, ObjectContextKind::Dim(d) if !blocks.contains(&d.block)))
+        })
+        .map(|(handle, _)| *handle)
+        .collect()
+}
+
 /// AWE (T72/S5): anonymous dimension blocks (`*D…`) that no DIMENSION,
 /// INSERT or TABLE references, with every handle that belongs to them: the
 /// record, its BLOCK/ENDBLK, its entities, and the extension dictionaries
@@ -189,7 +255,9 @@ fn dxf_class_number(
 /// of the drawing it shows and its own DXFOUT never writes them; read back
 /// from a DXF, AutoCAD keeps them (c001: 29 extra blocks and 269 extra
 /// entities inside blocks against the DWG it came from).
-pub(crate) fn orphan_dimension_blocks(document: &CadDocument) -> (HashSet<Handle>, HashSet<Handle>) {
+pub(crate) fn orphan_dimension_blocks(
+    document: &CadDocument,
+) -> (HashSet<Handle>, HashSet<Handle>) {
     let mut used: HashSet<String> = HashSet::new();
     for entity in document.entities() {
         match entity {
@@ -280,6 +348,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             skipped_handles: HashSet::new(),
             document_dwg_source_version: None,
             unknown_object_proxies: HashMap::new(),
+            proxy_class_numbers: HashMap::new(),
             omitted_handles: HashSet::new(),
             assoc_upgrade: Default::default(),
             assoc_upgrading_body: false,
@@ -303,6 +372,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         let mut set = HashSet::new();
         self.unknown_object_proxies.clear();
         let class_numbers = dxf_class_numbers(document);
+        self.proxy_class_numbers = document
+            .classes
+            .iter()
+            .filter_map(|class| {
+                dxf_class_number(&class_numbers, &class.dxf_name, &class.cpp_class_name)
+                    .map(|number| (i32::from(class.class_number), number))
+            })
+            .collect();
         // Object handles — but EXCLUDE unsupported objects read from DWG that
         // have no DXF representation (Unknown with no raw_dxf_codes):
         // write_unknown_object skips those, so any reference to them would
@@ -505,6 +582,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         set.retain(|h| !skipped.contains(h));
         self.skipped_blocks = blocks;
         self.skipped_handles = skipped;
+        // AWE (T610/D4, D6, D7): objects DXFIN refuses, see `dxf_left_out_objects`.
+        let mut left_out = dxf_left_out_objects(document, self.dxf_version);
+        left_out.extend(dimension_contexts_without_block(document, &self.skipped_handles));
+        set.retain(|h| !left_out.contains(h));
+        self.skipped_handles.extend(left_out);
         self.omitted_handles = document
             .objects
             .keys()
@@ -2394,12 +2476,16 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 ..Default::default()
             });
         common.owner_handle = owner;
+        // AWE (T610/D12): one layer group. The common data writes the BLOCK's own layer; a
+        // second `8 0` followed it.
+        if common.layer.is_empty() || document.layers.get(&common.layer).is_none() {
+            common.layer = "0".to_string();
+        }
         self.write_common_entity_data(&common, owner)?;
         // Paper space flag (group code 67) for all paper space blocks
-        if is_paper_space {
+        if is_paper_space && !self.writing_paper_space {
             self.writer.write_i16(67, 1)?;
         }
-        self.writer.write_string(8, "0")?;
         self.writer.write_subclass("AcDbBlockBegin")?;
         self.writer.write_string(2, block_record.name())?;
         self.writer.write_i16(70, flags)?;
@@ -2709,9 +2795,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             } else {
                 graphics
             };
+            let class_id = self.dxf_proxy_class_id(data.class_id);
             return self.write_proxy_body_dxf(
                 498,
-                data.class_id,
+                class_id,
                 data.dwg_version,
                 data.maintenance_version,
                 data.from_dxf,
@@ -3581,8 +3668,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_double(141, value.orientation.y)?;
                 self.writer.write_double(142, value.orientation.z)?;
             }
-            DynamicBlockData::LookupGrip(value)
-            | DynamicBlockData::PolarGrip(value)
+            DynamicBlockData::LookupGrip(value) => {
+                self.write_dynamic_grip_dxf(value)?;
+                // AWE (T610/D1): the DXF subclass marker spells "LookUp" with a capital U (the C++
+                // class name in CLASSES keeps "Lookup"); the reference application discards the
+                // drawing on the other spelling ("Class separator ... expected").
+                self.writer.write_subclass("AcDbBlockLookUpGrip")?;
+            }
+            DynamicBlockData::PolarGrip(value)
             | DynamicBlockData::RotationGrip(value)
             | DynamicBlockData::VisibilityGrip(value)
             | DynamicBlockData::XYGrip(value)
@@ -3624,10 +3717,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             }
             DynamicBlockData::LookupParameter(value) => {
                 self.write_dynamic_one_point_dxf(&value.parameter)?;
-                self.writer.write_subclass("AcDbBlockLookupParameter")?;
-                self.writer.write_i32(94, value.index)?;
+                // AWE (T610/D1): subclass "AcDbBlockLookUpParameter", then 303, 304, 94, as the
+                // reference application writes it.
+                self.writer.write_subclass("AcDbBlockLookUpParameter")?;
                 self.writer.write_string(303, &value.lookup_name)?;
                 self.writer.write_string(304, &value.lookup_description)?;
+                self.writer.write_i32(94, value.index)?;
             }
             DynamicBlockData::PointParameter(value) => {
                 self.write_dynamic_one_point_dxf(&value.parameter)?;
@@ -4234,9 +4329,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             common.graphic_data = None;
             self.write_common_entity_data(&common, owner)?;
             self.writer.write_subclass("AcDbProxyEntity")?;
+            let class_id = self.dxf_proxy_class_id(data.class_id);
             self.write_proxy_body_dxf(
                 498,
-                data.class_id,
+                class_id,
                 data.dwg_version,
                 data.maintenance_version,
                 false,
@@ -4442,9 +4538,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_subclass("AcDbEntity")?;
             self.writer.write_string(8, &polyline.common.layer)?;
             // Propagate parent color to vertex so CAD doesn't flag mismatch
-            if polyline.common.color != Color::ByLayer {
-                self.writer.write_color(62, polyline.common.color)?;
-            }
+            // (AWE T610/D10: the true color too, not only the nearest ACI).
+            self.write_vertex_color(&polyline.common)?;
             self.writer.write_subclass("AcDbVertex")?;
             self.writer.write_subclass("AcDb3dPolylineVertex")?;
             self.writer.write_point3d(10, vertex.location)?;
@@ -4504,16 +4599,20 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
         // Write vertices with proper subclass markers
         for vertex in polyline.vertices.iter() {
-            let vertex_handle = self.allocate_handle();
+            // AWE (T610/D10): a vertex read from DWG keeps its handle.
+            let vertex_handle = if vertex.handle.is_null() {
+                self.allocate_handle()
+            } else {
+                vertex.handle
+            };
             self.writer.write_entity_type("VERTEX")?;
             self.writer.write_handle(5, vertex_handle)?;
             self.writer.write_handle(330, polyline_handle)?;
             self.writer.write_subclass("AcDbEntity")?;
             self.writer.write_string(8, &polyline.common.layer)?;
             // Propagate parent color to vertex so CAD doesn't flag mismatch
-            if polyline.common.color != Color::ByLayer {
-                self.writer.write_color(62, polyline.common.color)?;
-            }
+            // (AWE T610/D10: the true color too, not only the nearest ACI).
+            self.write_vertex_color(&polyline.common)?;
             self.writer.write_subclass("AcDbVertex")?;
             self.writer.write_subclass("AcDb2dVertex")?;
             self.writer.write_point3d(10, vertex.location)?;
@@ -4545,6 +4644,29 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         }
         self.writer.write_string(8, &polyline.common.layer)?;
 
+        Ok(())
+    }
+
+    /// The linetype and color of a VERTEX: its POLYLINE's, as the reference application writes
+    /// them (6; 62, and 420/430 for a true or book color). AWE (T610/D10): only 62 was copied,
+    /// so every vertex of a true-color polyline differed from its owner (AUDIT "color !=
+    /// owner's"). AWE (T618): no 6 either, so every vertex of a polyline with its own linetype
+    /// did (WORK w0085 → DXF 2018: AUDIT `AcDb2dVertex: linetype != owner's` ×1 152).
+    fn write_vertex_color(&mut self, owner: &crate::entities::EntityCommon) -> Result<()> {
+        if owner.has_linetype() {
+            self.writer.write_string(6, &owner.linetype)?;
+        }
+        if owner.color != Color::ByLayer {
+            self.writer.write_color(62, owner.color)?;
+        }
+        if self.dxf_version >= DxfVersion::AC1018 {
+            if let Some(tc) = owner.color.to_true_color_value() {
+                self.writer.write_i32(420, tc)?;
+            }
+            if let Some(name) = &owner.color_name {
+                self.writer.write_string(430, name)?;
+            }
+        }
         Ok(())
     }
 
@@ -4849,8 +4971,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
         self.writer.write_i16(71, spline.degree as i16)?;
         self.writer.write_i16(72, knots.len() as i16)?;
-        self.writer
-            .write_i16(73, control_points.len() as i16)?;
+        self.writer.write_i16(73, control_points.len() as i16)?;
         self.writer.write_i16(74, spline.fit_points.len() as i16)?;
 
         // Knot / control-point / fit tolerances (round-trip the stored values).
@@ -5618,9 +5739,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             // ("Bad entity layer") and AUDIT reports a different one ("layer != owner's").
             self.writer.write_string(8, &polyline.common.layer)?;
             // Propagate parent color to vertex so CAD doesn't flag mismatch
-            if polyline.common.color != Color::ByLayer {
-                self.writer.write_color(62, polyline.common.color)?;
-            }
+            // (AWE T610/D10: the true color too, not only the nearest ACI).
+            self.write_vertex_color(&polyline.common)?;
             self.writer.write_subclass("AcDbVertex")?;
             self.writer.write_subclass("AcDb3dPolylineVertex")?;
             self.writer.write_point3d(10, vertex.position)?;
@@ -6247,6 +6367,16 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.write_xdata(&value.xdata)
     }
 
+    /// AWE (T610/D2): `304 ACVALUE_END` closes a table or field value only in R2007+ DXF; the
+    /// reference application's R2004 DXF has no terminator, and it discards a drawing whose
+    /// TABLECONTENT carries one ("Premature end of object").
+    fn write_acvalue_end(&mut self) -> Result<()> {
+        if self.dxf_version >= DxfVersion::AC1021 {
+            self.writer.write_string(304, "ACVALUE_END")?;
+        }
+        Ok(())
+    }
+
     fn write_field_value_dxf(&mut self, value: &CellValue) -> Result<()> {
         self.write_cell_value_dxf_masked(value, 1, false)?;
         if self.dxf_version >= DxfVersion::AC1021 {
@@ -6323,7 +6453,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 ObjectType::TableContent(table) => self.write_table_content_object_dxf(table)?,
                 ObjectType::Scale(scale) => self.write_scale(scale)?,
                 ObjectType::ObjectContextData(ctx) => self.write_object_context_data(ctx)?,
-                ObjectType::SortEntitiesTable(table) => self.write_sort_entities_table(table)?,
+                ObjectType::SortEntitiesTable(table) => {
+                    self.write_sort_entities_table(table, document)?
+                }
                 ObjectType::DictionaryVariable(var) => self.write_dictionary_variable(var)?,
                 ObjectType::VisualStyle(obj) => self.write_visualstyle(obj)?,
                 ObjectType::Material(obj) => self.write_material(obj)?,
@@ -6358,7 +6490,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 ObjectType::FieldList(obj) => self.write_field_list_dxf(obj)?,
                 ObjectType::RegisteredClass(obj) => self.write_registered_class_object_dxf(obj)?,
                 ObjectType::DgnLineStyle(obj) => self.write_dgn_line_style_object_dxf(obj)?,
-                ObjectType::ProxyObject(obj) => self.write_proxy_object_dxf(obj)?,
+                ObjectType::ProxyObject(obj) => {
+                    // AWE (T610/D11): renumbered against this DXF's CLASSES.
+                    let mut proxy = obj.clone();
+                    proxy.class_id = self.dxf_proxy_class_id(obj.class_id);
+                    self.write_proxy_object_dxf(&proxy)?
+                }
                 ObjectType::Arch(obj) if obj.raw_dxf_codes.is_none() => {
                     // AWE (T591): an AEC object read from DWG goes out as a proxy.
                     if let Some(mut proxy) = self.unknown_object_proxies.remove(handle) {
@@ -6680,6 +6817,13 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// size of the R2007+ string stream in bits, present only when the proxied
     /// object itself was saved in an R2007+ format (DHL code 27 and up).
     /// 94 always terminates the object-id list, even when it is empty.
+    ///
+    /// AWE (T610/D11): the string stream of such a body goes in `311*` right
+    /// after `162`/`96` (R2007+ DXF), or, in R2000/R2004 DXF, after the main
+    /// data in the `93`/`310*` run with its size and flag bit, as the R2007+
+    /// DWG record holds it (see `io::dxf::proxy_strings`). It was appended
+    /// to the main data bytes, so the reference application erased every
+    /// such proxy (AEC objects in DXF 2018: AUDIT 469-481, 1 of 300 kept).
     #[allow(clippy::too_many_arguments)]
     fn write_proxy_body_dxf(
         &mut self,
@@ -6715,23 +6859,34 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             }
         }
         const DHL_1021: i32 = 27;
-        if self.dxf_version >= DxfVersion::AC1021 && dwg_version >= DHL_1021 {
-            let text_bits = text_payload.bit_count as i64;
+        let (data, data_bits) = if dwg_version < DHL_1021 {
+            (payload.data(), payload.bit_count)
+        } else if self.dxf_version >= DxfVersion::AC1021 {
+            let text_bits = text_payload.bit_count;
             if v2010 {
-                self.writer.write_i64(162, text_bits)?;
+                self.writer.write_i64(162, i64::from(text_bits))?;
             } else {
                 self.writer.write_i32(96, text_bits as i32)?;
             }
-        }
-        if v2010 {
-            self.writer.write_i64(161, payload.bit_count as i64)?;
+            if text_bits != 0 {
+                for chunk in text_payload.data().chunks(127) {
+                    self.writer.write_binary(311, chunk)?;
+                }
+            }
+            (payload.data(), payload.bit_count)
         } else {
-            self.writer.write_i32(93, payload.bit_count as i32)?;
+            crate::io::dxf::proxy_strings::inline(
+                &payload.data(),
+                payload.bit_count,
+                &text_payload.data(),
+                text_payload.bit_count,
+            )
+        };
+        if v2010 {
+            self.writer.write_i64(161, i64::from(data_bits))?;
+        } else {
+            self.writer.write_i32(93, data_bits as i32)?;
         }
-        let mut data = payload.data();
-        // No sample in the wild carries a non-empty string stream; keep it
-        // lossless by appending it after the main data (split again on read).
-        data.extend_from_slice(&text_payload.data());
         for chunk in data.chunks(127) {
             self.writer.write_binary(310, chunk)?;
         }
@@ -6741,6 +6896,18 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         }
         self.writer.write_i32(94, 0)?;
         Ok(())
+    }
+
+    /// AWE (T610/D11): the `91` of a proxy kept from the source: the reference
+    /// application looks the class up by 500 + its position in this DXF's
+    /// CLASSES section, which drops classes the source listed (T600: a shifted
+    /// number turns VLO-VL into a bare proxy, or names a built-in class and
+    /// the drawing is refused).
+    fn dxf_proxy_class_id(&self, class_id: i32) -> i32 {
+        self.proxy_class_numbers
+            .get(&class_id)
+            .copied()
+            .unwrap_or(class_id)
     }
 
     fn write_proxy_object_dxf(&mut self, object: &crate::objects::ProxyObject) -> Result<()> {
@@ -7568,15 +7735,25 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_i16(177, value.path_option)?;
                 self.writer.write_i32(93, value.status_flags)?;
                 self.writer.write_string(304, &value.update_status)?;
+                // AWE (T610/D9): the reference application writes the entries as
+                // `94 <n>` and one `330` each, then the hard owner `360`, then an
+                // empty `305 CUSTOMDATA` data map (`1 DATAMAP_BEGIN`, `90 0`,
+                // `309 DATAMAP_END`). The entries inside the data map, with the owner
+                // after it, made DXFIN stop ("Premature end of object" in DATALINK).
+                // An entry with text (none seen in its files) keeps it as `304` after
+                // its handle.
                 self.writer.write_i32(94, value.custom_data.len() as i32)?;
-                self.writer.write_string(305, "CUSTOMDATA")?;
-                self.writer.write_string(1, "DATAMAP_BEGIN")?;
                 for item in &value.custom_data {
                     self.writer.write_handle(330, item.target)?;
-                    self.writer.write_string(304, &item.value)?;
+                    if !item.value.is_empty() {
+                        self.writer.write_string(304, &item.value)?;
+                    }
                 }
-                self.writer.write_string(309, "DATAMAP_END")?;
                 self.writer.write_handle(360, value.hard_owner)?;
+                self.writer.write_string(305, "CUSTOMDATA")?;
+                self.writer.write_string(1, "DATAMAP_BEGIN")?;
+                self.writer.write_i32(90, 0)?;
+                self.writer.write_string(309, "DATAMAP_END")?;
                 Ok(())
             }
             Data::PersistentSubentityManager(value) => {
@@ -8761,7 +8938,16 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             ObjectContextKind::Dim(d) => {
                 self.writer
                     .write_subclass("AcDbDimensionObjectContextData")?;
-                self.writer.write_handle(2, d.block)?;
+                // AWE (T610b): group 2 is the dimension block's *name* (`*D19`), as the
+                // reference application writes it; a handle there made DXFIN discard the
+                // drawing ("Invalid dimension block name"). Contexts whose block is not
+                // written are left out (`dimension_contexts_without_block`).
+                let block_name = self
+                    .block_record_names
+                    .get(&d.block)
+                    .cloned()
+                    .unwrap_or_default();
+                self.writer.write_string(2, &block_name)?;
                 self.writer.write_bool(293, d.b293)?;
                 self.writer.write_double(10, d.def_pt.x)?;
                 self.writer.write_double(20, d.def_pt.y)?;
@@ -8856,7 +9042,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 }
             }
             ObjectContextKind::Leader(value) => {
-                self.writer.write_subclass("AcDbLeaderObjectContextData")?;
+                // AWE (T610b): no subclass marker of its own; the points follow
+                // AcDbAnnotScaleObjectContextData, as the reference application writes
+                // them. With the marker DXFIN discards the drawing ("Missing DXF group
+                // code: 1" in ACDB_LEADEROBJECTCONTEXTDATA_CLASS).
                 self.writer.write_i32(70, value.points.len() as i32)?;
                 for point in &value.points {
                     self.writer.write_point3d(10, *point)?;
@@ -8944,7 +9133,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     }
 
     /// Write SortEntitiesTable object
-    fn write_sort_entities_table(&mut self, table: &SortEntitiesTable) -> Result<()> {
+    fn write_sort_entities_table(
+        &mut self,
+        table: &SortEntitiesTable,
+        document: &CadDocument,
+    ) -> Result<()> {
         self.writer.write_string(0, "SORTENTSTABLE")?;
         if table.raw_dxf_version == Some(self.dxf_version) {
             if let Some(raw_dxf_codes) = &table.raw_dxf_codes {
@@ -8967,7 +9160,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // the keys by newly allocated handles; those are larger than every
         // entity handle, so every listed entity was drawn after every unlisted
         // one and a WIPEOUT could cover what it was drawn under.
-        for entry in table.entries() {
+        // AWE (T618): one entry per sort handle (`entries_for_save`).
+        // AWE (T623): and none for an entity the file does not hold, one of
+        // another block, or one keyed by its own handle (see the DWG writer).
+        let valid = &self.valid_handles;
+        let live = |h: Handle| valid.is_empty() || valid.contains(&h);
+        for entry in table.entries_to_write(document, live) {
             self.writer.write_handle(331, entry.entity_handle)?;
             self.writer.write_handle(5, entry.sort_handle)?;
         }
@@ -9450,8 +9648,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 let timestamp = value.last_updated_julian_day as f64
                     + value.last_updated_milliseconds as f64 / 86_400_000.0;
                 self.writer.write_double(40, timestamp)?;
+                // AWE (T610/D3): no leading 90; the reference application stops reading at it
+                // ("Layer Name (group code 8) expected").
                 self.writer.write_subclass("AcDbLayerIndex")?;
-                self.writer.write_i32(90, 0)?;
                 for entry in &value.entries {
                     self.writer.write_string(8, &entry.name)?;
                     self.writer.write_handle(360, entry.id_buffer)?;
@@ -9865,18 +10064,20 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 _ => return None,
             };
         let source = version.or(document.dwg_source_version)?;
-        if source < DxfVersion::AC1012 || source > self.dxf_version {
+        // AWE (T610/D11): a body newer than the DXF is kept too. The reference
+        // application reads it from DXF (an R2018 AEC body in DXF 2004: all 300
+        // proxies kept with their classes; VLO-VL rebuilt), unlike from DWG (T563).
+        if source < DxfVersion::AC1012 {
             return None;
         }
         let class_id = dxf_class_number(class_numbers, type_name, cpp_class_name)?;
         let body = crate::io::dwg::raw_proxy::parse_raw_object(raw, handle_bits, source).ok()?;
         let (reactors, xdictionary) = links.unwrap_or((body.reactors, body.xdictionary));
         let dwg_version = crate::io::dwg::raw_proxy::proxy_data_format(source);
-        // `write_proxy_body_dxf` frames string-stream bits only there.
+        // `write_proxy_body_dxf` frames string-stream bits for R2007+ bodies
+        // only (in 311 groups, or inline before R2007 DXF: T610/D11).
         const DHL_1021: i32 = 27;
-        if body.text.bit_count != 0
-            && (self.dxf_version < DxfVersion::AC1021 || dwg_version < DHL_1021)
-        {
+        if body.text.bit_count != 0 && dwg_version < DHL_1021 {
             return None;
         }
         let maintenance_version = if document.dwg_source_version == Some(source) {
@@ -11219,7 +11420,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_string(300, &value.name)?;
             self.writer.write_string(301, "DATAMAP_VALUE")?;
             self.write_field_cell_value_dxf(&value.value)?;
-            self.writer.write_string(304, "ACVALUE_END")?;
+            self.write_acvalue_end()?;
         }
         self.writer.write_string(309, "DATAMAP_END")?;
         Ok(())
@@ -11379,7 +11580,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             TableCellContentType::Value => {
                 self.writer.write_string(300, "VALUE")?;
                 self.write_field_cell_value_dxf(&content.value)?;
-                self.writer.write_string(304, "ACVALUE_END")?;
+                self.write_acvalue_end()?;
             }
             TableCellContentType::Field => {
                 self.writer
@@ -11917,7 +12118,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             {
                 self.writer.write_string(301, "CELL_VALUE")?;
                 self.write_field_cell_value_dxf(&content.value)?;
-                self.writer.write_string(304, "ACVALUE_END")?;
+                self.write_acvalue_end()?;
             }
 
             if !content.attributes.is_empty() {
@@ -12232,8 +12433,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // Size
         self.writer.write_double(40, shape.size)?;
 
-        // Shape name
-        self.writer.write_string(2, &shape.shape_name)?;
+        // Shape name. AWE (T610/D5): without a name (its .shx file was not found) the
+        // reference application writes the shape number as 70 and no 2; DXFIN discards a
+        // drawing with `2 ""` ("Undefined shape").
+        if shape.shape_name.trim().is_empty() {
+            self.writer.write_i16(70, shape.shape_number as i16)?;
+        } else {
+            self.writer.write_string(2, &shape.shape_name)?;
+        }
 
         // Rotation
         if shape.rotation.abs() > 1e-10 {
@@ -12400,9 +12607,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             // "AcDbPolygonMeshVertex layer != owner's" otherwise; DWG vertices read as layer 0).
             self.writer.write_string(8, &mesh.common.layer)?;
             // Propagate parent color to vertex so CAD doesn't flag mismatch
-            if mesh.common.color != Color::ByLayer {
-                self.writer.write_color(62, mesh.common.color)?;
-            }
+            // (AWE T610/D10: the true color too, not only the nearest ACI).
+            self.write_vertex_color(&mesh.common)?;
             self.writer.write_subclass("AcDbVertex")?;
             self.writer.write_subclass("AcDbPolygonMeshVertex")?;
             self.writer.write_point3d(10, vertex.location)?;

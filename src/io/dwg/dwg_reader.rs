@@ -1531,6 +1531,7 @@ impl<R: Read + Seek> DwgReader<R> {
                                         | "legacy-vx-record-ignored"
                                         | "font-table-record-kept"
                                         | "owned-list-truncated"
+                                        | "owned-list-dangling-skipped"
                                 ))
                                 .map(|diagnostic| diagnostic.message.clone())
                                 .unwrap_or_else(|| "Invalid DWG object records".to_string())));

@@ -459,6 +459,10 @@ pub struct DwgFileHeaderWriterAC21 {
     next_page_id: i64,
     /// Skip LZ77 compression for debugging (store raw + RS only).
     pub skip_lz77: bool,
+    /// AWE (T610c): explicit page ends (exclusive byte offsets into the section
+    /// data, ascending, the last one the data length) for named sections. A
+    /// section without an entry is cut into pages of its spec page size.
+    page_ends: std::collections::HashMap<String, Vec<usize>>,
 }
 
 impl DwgFileHeaderWriterAC21 {
@@ -482,6 +486,7 @@ impl DwgFileHeaderWriterAC21 {
             crc_seed: 0,
             next_page_id: 1,
             skip_lz77: false,
+            page_ends: std::collections::HashMap::new(),
         })
     }
 
@@ -490,6 +495,15 @@ impl DwgFileHeaderWriterAC21 {
     /// For AC21, handles are relative to decompressed section data (always 0).
     pub fn handle_section_offset(&self) -> usize {
         0
+    }
+
+    /// AWE (T610c): cut section `name` into pages ending at `ends` (see
+    /// `page_ends`). Ends past the data, unsorted or repeated are dropped; the
+    /// data length is always the last end. Each page then declares its own
+    /// size in the section map, as the reference application's files do for
+    /// `AcDb:AcDbObjects` (pages of 56 320 to 70 400 bytes in one drawing).
+    pub fn set_page_ends(&mut self, name: &str, ends: Vec<usize>) {
+        self.page_ends.insert(name.to_string(), ends);
     }
 
     /// Add a section to the file.
@@ -528,6 +542,32 @@ impl DwgFileHeaderWriterAC21 {
             data_size: data.len() as u64,
             pages: Vec::new(),
         };
+
+        // AWE (T610c): an explicit page layout for this section.
+        if let Some(ends) = self.page_ends.get(name).cloned() {
+            let skip_lz77 = self.skip_lz77;
+            let mut start = 0usize;
+            let mut cuts: Vec<usize> = ends
+                .into_iter()
+                .filter(|end| *end > 0 && *end < data.len())
+                .collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            cuts.push(data.len());
+            for end in cuts {
+                if end <= start {
+                    continue;
+                }
+                let bytes = &data[start..end];
+                let page = encode_data_page(bytes, encoding, skip_lz77);
+                let page_record =
+                    self.write_encoded_data_page(output, page, start as u64, bytes.len() as u64)?;
+                section.pages.push(page_record);
+                start = end;
+            }
+            self.sections.push(section);
+            return Ok(());
+        }
 
         // Partition and encode pages in parallel. Stream offsets/page ids stay
         // deterministic because completed pages are written serially in input

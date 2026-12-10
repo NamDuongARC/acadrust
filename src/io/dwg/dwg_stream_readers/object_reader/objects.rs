@@ -1283,8 +1283,12 @@ pub fn read_multileader_style(
     let enable_block_rotation = reader.read_bit();
     let block_content_connection = reader.read_bit_short();
     let scale_factor = reader.read_bit_double();
-    let property_changed = reader.read_bit();
+    // AWE (T601): the DWG body stores the annotative bit (DXF 296) before
+    // the property-changed bit (DXF 295), the reverse of the DXF order. The
+    // reference program's DXF of the same drawing has 296 = 1, 295 = 0 for
+    // its `Annotative` style; reading them in DXF order swapped the two.
     let is_annotative = reader.read_bit();
+    let property_changed = reader.read_bit();
     let break_gap_size = reader.read_bit_double();
 
     // AWE (T274/R6): before R2010 the style has no top/bottom attachment.

@@ -551,7 +551,9 @@ pub fn read_layer(
     // R13/R14 records carry no plot flag (it arrived with R2000), so a layer
     // plots unless the record says otherwise — as a new layer and DXF do.
     let mut plottable = true;
-    let mut line_weight: i16 = 0;
+    // AWE (T610/D8): nor a lineweight; the layer takes the default (-3), as the reference
+    // application gives it when it writes such a drawing as R2000+ (`370 -3`).
+    let mut line_weight: i16 = -3;
 
     if version.r2000_plus() {
         let values = reader.read_bit_short();

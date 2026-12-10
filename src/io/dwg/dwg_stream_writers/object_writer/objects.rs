@@ -2514,8 +2514,10 @@ impl<'a> DwgObjectWriter<'a> {
             .write_bit_short(style.block_content_connection as i16);
 
         self.writer.write_bit_double(style.scale_factor);
-        self.writer.write_bit(style.property_changed);
+        // AWE (T601): annotative (DXF 296) comes before property-changed
+        // (DXF 295) in the DWG body; see `read_multileader_style`.
         self.writer.write_bit(style.is_annotative);
+        self.writer.write_bit(style.property_changed);
         self.writer.write_bit_double(style.break_gap_size);
 
         // R2010+ additional fields
@@ -2944,7 +2946,10 @@ impl<'a> DwgObjectWriter<'a> {
         let type_code = self.class_type_code("SORTENTSTABLE", common::OBJ_SORTENTSTABLE);
         self.write_common_non_entity_data(type_code, table.handle, table.owner_handle, &[], &None);
 
-        let entries: Vec<_> = table.entries().collect();
+        // AWE (T618): one entry per sort handle (`entries_for_save`).
+        // AWE (T623): and none for a self-keyed entity or one the table's
+        // block does not list (`entries_to_write`).
+        let entries = table.entries_to_write(self.document, |_| true);
         self.writer.write_bit_long(entries.len() as i32);
 
         // Sort handles are stored inline in the DATA section (one per entry);

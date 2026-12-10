@@ -66,6 +66,10 @@ struct Plan {
     param_owner: Vec<(Handle, Handle)>,
     /// Action parameters that carry the R2013 flag.
     flagged_params: Vec<Handle>,
+    /// AWE (T601): parameter-based action bodies still at action-body
+    /// version 2 that no planned action moves parameters to, among them
+    /// bodies whose action is not in the drawing.
+    body_versions: Vec<Handle>,
 }
 
 impl Plan {
@@ -82,6 +86,9 @@ impl Plan {
             }
             if action_param(&object.data).is_some_and(|param| param.is_r2013 != 0) {
                 plan.flagged_params.push(handle);
+            }
+            if action_body(&object.data, target).is_some_and(|body| body.version >= 2) {
+                plan.body_versions.push(handle);
             }
             let Some(action) = action(&object.data) else {
                 continue;
@@ -116,7 +123,7 @@ impl Plan {
     }
 
     fn is_empty(&self) -> bool {
-        self.actions.is_empty() && self.flagged_params.is_empty()
+        self.actions.is_empty() && self.flagged_params.is_empty() && self.body_versions.is_empty()
     }
 
     fn apply(self, document: &mut CadDocument, target: DxfVersion) {
@@ -164,6 +171,23 @@ impl Plan {
                 }
             }
         }
+        // AWE (T601): the down-save writes every parameter-based body at
+        // action-body version 1, also one whose action moved nothing to it or
+        // is missing. A WORK drawing (2018) held two array action bodies whose
+        // action was not in the file (the reference application leaves them
+        // out of its DXF); saved as 2004 at version 2 the reference
+        // application refused the file (`ErrorStatus=53`, RECOVER:
+        // `eDwgObjectImproperlyRead` on both bodies). At version 1 it opens
+        // with the AUDIT of the original.
+        for handle in &self.body_versions {
+            if let Some(ObjectType::Associative(object)) = document.objects.get_mut(handle) {
+                if let Some((action_body, _)) = body_mut(&mut object.data, target) {
+                    if action_body.version >= 2 {
+                        action_body.version = 1;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -202,6 +226,19 @@ fn parameter_body(
         AssociativeData::ArrayActionBody(value) => Some(&value.parameter_body),
         AssociativeData::ArrayModifyActionBody(value) => Some(&value.body.parameter_body),
         AssociativeData::SmartCenterActionBody(value) => Some(&value.parameter_body),
+        _ => None,
+    }
+}
+
+fn action_body(data: &AssociativeData, target: DxfVersion) -> Option<&AssocActionBody> {
+    match data {
+        AssociativeData::SurfaceActionBody(value) => Some(&value.action_body),
+        AssociativeData::AnnotationActionBody(value) if target < DxfVersion::AC1024 => {
+            Some(&value.annotation.action_body)
+        }
+        AssociativeData::ArrayActionBody(value) => Some(&value.action_body),
+        AssociativeData::ArrayModifyActionBody(value) => Some(&value.body.action_body),
+        AssociativeData::SmartCenterActionBody(value) => Some(&value.action_body),
         _ => None,
     }
 }
@@ -429,6 +466,40 @@ mod tests {
         };
         assert_eq!(body.parameter_body.dependencies, vec![Handle::new(0x103)]);
         assert_eq!(assoc(&cow, 0x103).owner, Handle::new(0x102));
+    }
+
+    /// AWE (T601): a body whose action is not in the drawing still goes to
+    /// action-body version 1, and stays in the drawing.
+    #[test]
+    fn orphan_bodies_are_written_at_version_1() {
+        let mut document = r2018_network();
+        document.version = DxfVersion::AC1018;
+        document.dwg_source_version = Some(DxfVersion::AC1032);
+        let mut orphan = AssocArrayActionBody::default();
+        orphan.action_body.version = 2;
+        put(
+            &mut document,
+            0x200,
+            0x1FF,
+            "ACDBASSOCARRAYACTIONBODY",
+            AssociativeData::ArrayActionBody(orphan),
+        );
+        let mut cow = Cow::Borrowed(&document);
+        prepare_for_save(&mut cow);
+        let AssociativeData::ArrayActionBody(body) = &assoc(&cow, 0x200).data else {
+            panic!("orphan body");
+        };
+        assert_eq!(body.action_body.version, 1);
+        assert_eq!(assoc(&cow, 0x200).owner, Handle::new(0x1FF));
+
+        // A save as R2013+ keeps version 2.
+        document.version = DxfVersion::AC1032;
+        let mut cow = Cow::Borrowed(&document);
+        prepare_for_save(&mut cow);
+        let AssociativeData::ArrayActionBody(body) = &assoc(&cow, 0x200).data else {
+            panic!("orphan body");
+        };
+        assert_eq!(body.action_body.version, 2);
     }
 
     #[test]

@@ -13,12 +13,30 @@ use super::{append_hex_bytes, parse_dxf_handle, SectionReader};
 impl<'a> SectionReader<'a> {
     fn read_table_value_dxf(&mut self) -> Result<CellValue> {
         let mut value = CellValue::new();
+        // AWE (T610/D2): an R2007+ value opens with 93 and closes with `304 ACVALUE_END`; the
+        // R2004 form (no 93, no 94/300/302, no terminator) ends at the first group that is not
+        // part of the value body, which is left for the caller.
+        let mut first = true;
+        let mut pre_2007 = false;
         while let Some(pair) = self.reader.read_pair()? {
             if pair.code == 0 {
                 self.reader.push_back(pair);
                 break;
             }
             if pair.code == 304 {
+                break;
+            }
+            if first {
+                pre_2007 = pair.code != 93;
+                first = false;
+            }
+            if pre_2007
+                && !matches!(
+                    pair.code,
+                    90 | 91 | 140 | 1 | 2 | 92 | 11 | 21 | 31 | 310..=319 | 330
+                )
+            {
+                self.reader.push_back(pair);
                 break;
             }
             match pair.code {

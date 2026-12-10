@@ -2153,14 +2153,47 @@ impl DwgDocumentBuilder {
         // entity_mode=1 identifies paper space but not a particular layout.
         let mut binary_entity_owner: foldhash::HashMap<Handle, Handle> =
             foldhash::HashMap::default();
+        // AWE (T618): a drawing whose owned lists have dangling handles
+        // scattered through them (see `owned_list_dangling_runs`) is read with
+        // the recover rule for every list, also by a strict read.
+        let scattered_lists = if self.failsafe {
+            0
+        } else {
+            parsed_entries
+                .iter()
+                .filter(|entry| match entry {
+                    ParsedEntry::Block(_, data) => {
+                        owned_list_dangling_runs(&data.entity_handles, &handles) > 1
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+        let skip_dangling = self.failsafe || scattered_lists > 0;
+        if scattered_lists > 0 {
+            let message = format!(
+                "{scattered_lists} block entity lists have dangling handles between their entities; \
+                 the dangling handles are skipped in every list, as RECOVER does"
+            );
+            self.notifications
+                .notify(NotificationType::Warning, message.clone());
+            let mut diagnostic = ReadDiagnostic::new(
+                "owned-list-dangling-skipped",
+                ReadStage::RecordStream,
+                message,
+            );
+            diagnostic.section = Some("AcDb:AcDbObjects".to_string());
+            push_read_diagnostic(&mut diagnostics, diagnostic);
+        }
         for entry in &parsed_entries {
             if let ParsedEntry::Block(h, data) = entry {
                 let br_handle = Handle::from(*h);
                 // AWE (T565): only the part of the owned list before its first
                 // dangling handle makes the block's contents (E3). AWE (T575):
                 // a recover read skips the dangling handles instead, as the
-                // reference application's RECOVER does.
-                let listed: Vec<u64> = if self.failsafe {
+                // reference application's RECOVER does. AWE (T618): so does a
+                // strict read of a drawing with scattered dangling handles.
+                let listed: Vec<u64> = if skip_dangling {
                     owned_list_without_dangling(&data.entity_handles, &handles)
                 } else {
                     owned_list_before_dangling(&data.entity_handles, &handles).to_vec()
@@ -2170,7 +2203,7 @@ impl DwgDocumentBuilder {
                 // later entries name records the file holds says so: those
                 // entities stay unlisted (kept, not drawn) and RECOVER would
                 // keep them in the block.
-                if !self.failsafe && listed.len() < data.entity_handles.len() {
+                if !skip_dangling && listed.len() < data.entity_handles.len() {
                     let left_out = data.entity_handles[listed.len()..]
                         .iter()
                         .filter(|&&eh| eh != 0 && handles.binary_search(&eh).is_ok())
@@ -2899,6 +2932,41 @@ impl DwgDocumentBuilder {
                     document.objects.get_mut(&handle)
                 {
                     group.name = name;
+                }
+            }
+        }
+
+        // AWE (T601): an MLEADERSTYLE body has no name, only a description;
+        // the style's name is its key in the dictionary that owns it
+        // (ACAD_MLEADERSTYLE). Without this every style read from DWG came
+        // back with an empty name.
+        {
+            let style_names: Vec<(Handle, String)> = document
+                .objects
+                .values()
+                .filter_map(|object| match object {
+                    crate::objects::ObjectType::Dictionary(dictionary) => {
+                        Some(dictionary.entries.iter())
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .filter(|(name, handle)| {
+                    !name.trim().is_empty()
+                        && matches!(
+                            document.objects.get(handle),
+                            Some(crate::objects::ObjectType::MultiLeaderStyle(_))
+                        )
+                })
+                .map(|(name, handle)| (*handle, name.clone()))
+                .collect();
+            for (handle, name) in style_names {
+                if let Some(crate::objects::ObjectType::MultiLeaderStyle(style)) =
+                    document.objects.get_mut(&handle)
+                {
+                    if style.name.is_empty() {
+                        style.name = name;
+                    }
                 }
             }
         }
@@ -4338,6 +4406,8 @@ impl DwgDocumentBuilder {
         chain
     }
 
+    // Only the unit tests call it without lists (T610: dead code otherwise).
+    #[cfg(test)]
     fn rebuild_block_membership(
         document: &mut CadDocument,
         binary_entity_owner: Option<&foldhash::HashMap<Handle, Handle>>,
@@ -8958,6 +9028,32 @@ mod tests {
     }
 
     #[test]
+    fn dangling_runs_count_the_breaks_followed_by_an_entity() {
+        // AWE (T618). Sorted, as the builder passes the object map.
+        let source = [0x10u64, 0x11, 0x12, 0x20, 0x21];
+        // w0085: one run of dangling handles, then entities.
+        assert_eq!(
+            owned_list_dangling_runs(&[0x10, 0x11, 0x99, 0x98, 0x20, 0x21], &source),
+            1
+        );
+        // w0063: dangling handles between the entities.
+        assert_eq!(
+            owned_list_dangling_runs(&[0x10, 0x99, 0x11, 0x98, 0x97, 0x20, 0x96, 0x21], &source),
+            3
+        );
+        // Dangling handles at the end only, null entries, nothing dangling.
+        assert_eq!(
+            owned_list_dangling_runs(&[0x10, 0x11, 0x99, 0x98], &source),
+            0
+        );
+        assert_eq!(
+            owned_list_dangling_runs(&[0x10, 0, 0x11, 0, 0x12], &source),
+            0
+        );
+        assert_eq!(owned_list_dangling_runs(&[], &source), 0);
+    }
+
+    #[test]
     fn a_recover_read_skips_the_dangling_handles_of_an_owned_list() {
         // AWE (T575, E8 w0063). Sorted, as the builder passes the object map.
         let source = [0x10u64, 0x11, 0x12, 0x20, 0x21];
@@ -9352,6 +9448,37 @@ fn owned_list_before_dangling<'a>(list: &'a [u64], source_handles: &[u64]) -> &'
     &list[..end]
 }
 
+/// AWE (T618): the number of runs of consecutive dangling handles (not null,
+/// absent from the sorted object map `source_handles`) in an owned-entity
+/// list that are followed by an entry the map holds.
+///
+/// One run is what a strict read ends the list at ([`owned_list_before_dangling`],
+/// T549 w0085: 2 607 entities, 5 dangling handles, 1 637 entities; the
+/// reference application opens that drawing normally and counts the first
+/// 2 607). More than one, the dangling handles are scattered between the
+/// entities: E8 w0063 (`*Model_Space` names 533 handles, 18 in the map;
+/// 652 lists cut), which the reference application opens only through
+/// RECOVER, after which it counts the 18. A strict read of such a drawing
+/// takes the recover rule ([`owned_list_without_dangling`]) for every list;
+/// among 587 real drawings only these two have dangling list entries.
+fn owned_list_dangling_runs(list: &[u64], source_handles: &[u64]) -> usize {
+    let mut runs = 0;
+    let mut in_run = false;
+    for &handle in list {
+        if handle == 0 {
+            continue;
+        }
+        let dangling = source_handles.binary_search(&handle).is_err();
+        if dangling {
+            in_run = true;
+        } else if in_run {
+            runs += 1;
+            in_run = false;
+        }
+    }
+    runs
+}
+
 /// AWE (T575): the owned-entity list a recover read keeps: every entry the
 /// source object map (`source_handles`, sorted) holds, in list order, with
 /// the dangling handles dropped instead of ending the list.
@@ -9490,6 +9617,8 @@ fn rebuild_plot_style_dictionary(
 /// handle (else the first one) keeps its name. The others get the lowest
 /// numeric suffix not used by any stored or generated name, keeping their own
 /// casing. Groups are processed in file order so the result is deterministic.
+/// Only the unit tests call it without liveness (T610: dead code otherwise).
+#[cfg(test)]
 fn dedupe_block_names(
     blocks: &[(u64, String)],
     active_model: Handle,

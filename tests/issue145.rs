@@ -241,7 +241,19 @@ fn unknown_dwg_class_payload_text_and_references_survive_dxf_conversion() {
                     .with_version(target);
                     let loaded = read_dxf(writer.write_to_vec().unwrap());
                     let data = proxy(&loaded, handle);
-                    assert_eq!(data.class_id, i32::from(original.dwg_type_code));
+                    // AWE (T610/D11): numbered by the DXF's own CLASSES section (500 +
+                    // position), which the reader gives the class back.
+                    let _ = original.dwg_type_code;
+                    assert_eq!(
+                        data.class_id,
+                        i32::from(
+                            loaded
+                                .classes
+                                .get_by_name("MYVENDOR_ENTITY")
+                                .expect("class listed")
+                                .class_number
+                        )
+                    );
                     assert_eq!(data.payload.bit_count, expected_main.bit_count);
                     assert_eq!(data.payload.data(), expected_main.data());
                     assert_eq!(data.text_payload.bit_count, expected_text.bit_count);
