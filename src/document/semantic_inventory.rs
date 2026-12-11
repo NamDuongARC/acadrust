@@ -200,6 +200,7 @@ impl<'a> SemanticInventoryV1<'a> {
             truncated_block_lists: _,
             dimstyle_control_lists: _,
             dwg_source_version,
+            dxf_source_version: _,
             preview,
             acis_sab_handles: _,
             raw_acds_data: _,

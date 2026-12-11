@@ -3523,7 +3523,19 @@ impl<'a> SectionReader<'a> {
     }
 
     /// Read the CLASSES section
-    pub fn read_classes(&mut self, document: &mut CadDocument) -> Result<()> {
+    /// Read the CLASSES section and return the DXF name of each class in the
+    /// order the file lists it, duplicates included.
+    ///
+    /// AWE (T632): a proxy's class number (91) is the class's position in
+    /// the file, `500 + index`. The document's table can number the same
+    /// class differently: it starts from the default classes and merges
+    /// classes of the same name (an Architectural Desktop drawing lists some
+    /// twice). The reader maps the proxies' numbers through this list.
+    pub fn read_classes_in_file_order(
+        &mut self,
+        document: &mut CadDocument,
+    ) -> Result<Vec<String>> {
+        let mut file_order = Vec::new();
         // Read classes until ENDSEC
         while let Some(pair) = self.reader.read_pair()? {
             if pair.code == 0 && pair.value_string == "ENDSEC" {
@@ -3566,13 +3578,14 @@ impl<'a> SectionReader<'a> {
                         _ => {}
                     }
                 }
+                file_order.push(class.dxf_name.clone());
                 if !class.dxf_name.is_empty() {
                     document.classes.add_or_update(class);
                 }
             }
         }
 
-        Ok(())
+        Ok(file_order)
     }
 
     /// Read the TABLES section

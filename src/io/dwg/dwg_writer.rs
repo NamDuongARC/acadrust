@@ -76,6 +76,8 @@ impl DwgWriter {
         prepare_roundtrip_records(&mut prepared);
         // AWE (T572): R2007+ viewport (SUN) and material settings on 2004 saves.
         prepare_pre_r2007_roundtrip(&mut prepared);
+        // AWE (T632): LWPOLYLINE vertex ids kept by a pre-R2010 save.
+        prepare_vertex_identifier_roundtrip(&mut prepared);
         // AWE (T274/R5, R6): roundtrip EED lifted into R2007+ fields.
         crate::io::dwg::roundtrip_eed::prepare_for_save(&mut prepared);
         prepare_book_colors(&mut prepared)?;
@@ -1669,6 +1671,134 @@ fn restore_material_roundtrip(document: &mut CadDocument) {
             set_roundtrip_entries(document, record, entries);
         }
     }
+}
+
+/// AWE (T632): LWPOLYLINE vertex identifiers across pre-R2010 saves.
+///
+/// R2010 gave LWPOLYLINE vertices an identifier (DXF 91) that geometric
+/// constraints and associative dimensions refer to. When the reference CAD
+/// application saves such a polyline as 2004 (or 2007) it keeps the ids in
+/// the `VERTEXIDENTIFIER` group of an `ACAD_XREC_ROUNDTRIP` XRecord under the
+/// polyline's extension dictionary: one binary chunk (310) of little-endian
+/// int32 values, the first being the vertex count plus one, then one id per
+/// vertex (0 for a vertex without one). Its own R2010+ save of that file puts
+/// the ids back on the vertices and drops the record, and the extension
+/// dictionary with it when nothing else is left (observed on a WORK drawing,
+/// w0085: 11 polylines, ids matching the record one for one).
+///
+/// AWE kept the record on R2010+ saves and wrote the vertices without ids;
+/// the reference application's AUDIT then counted two errors it does not
+/// print (w0085 → 2018: 6, against 4 for the source). An R2010+ save now
+/// does the same as that application on the copy it writes. A record whose
+/// count does not match the polyline (vertices added or removed since) is
+/// kept as it is.
+fn prepare_vertex_identifier_roundtrip(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    use crate::entities::EntityType;
+    use crate::objects::ObjectType;
+    if document.version < DxfVersion::AC1024 {
+        return;
+    }
+    let mut found: Vec<(Handle, Handle, Vec<i32>)> = Vec::new();
+    {
+        let source: &CadDocument = &**document;
+        for entity in source.entities() {
+            let EntityType::LwPolyline(polyline) = entity else {
+                continue;
+            };
+            let owner = polyline.common.handle;
+            let Some(record) = roundtrip_record_of(source, owner) else {
+                continue;
+            };
+            let Some(ObjectType::XRecord(xrecord)) = source.objects.get(&record) else {
+                continue;
+            };
+            let Some(range) = roundtrip_group(&xrecord.entries, VERTEX_IDENTIFIER_KEY) else {
+                continue;
+            };
+            let Some(ids) =
+                decode_vertex_identifiers(&xrecord.entries[range], polyline.vertices.len())
+            else {
+                continue;
+            };
+            found.push((owner, record, ids));
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    let document = document.to_mut();
+    for (owner, record, ids) in found {
+        if let Some(EntityType::LwPolyline(polyline)) = document.get_entity_mut(owner) {
+            for (vertex, id) in polyline.vertices.iter_mut().zip(&ids) {
+                vertex.vertex_id = *id;
+            }
+        }
+        let mut entries = match document.objects.get(&record) {
+            Some(ObjectType::XRecord(xrecord)) => xrecord.entries.clone(),
+            _ => continue,
+        };
+        if let Some(range) = roundtrip_group(&entries, VERTEX_IDENTIFIER_KEY) {
+            entries.drain(range);
+        }
+        if !entries.is_empty() {
+            set_roundtrip_entries(document, record, entries);
+            continue;
+        }
+        let dictionary = document.extension_dictionary_handle(owner);
+        remove_roundtrip_record(document, owner, record, true);
+        if let Some(dictionary) = dictionary {
+            if !document.objects.contains_key(&dictionary) {
+                if let Some(entity) = document.get_entity_mut(owner) {
+                    entity.common_mut().xdictionary_handle = None;
+                }
+            }
+        }
+    }
+}
+
+const VERTEX_IDENTIFIER_KEY: &str = "VERTEXIDENTIFIER";
+
+/// The entries of the round-trip group `key`: from its 102 key to the next one.
+fn roundtrip_group(
+    entries: &[crate::objects::XRecordEntry],
+    key: &str,
+) -> Option<std::ops::Range<usize>> {
+    let start = entries
+        .iter()
+        .position(|entry| entry.code == 102 && entry.value.as_string() == Some(key))?;
+    let end = entries[start + 1..]
+        .iter()
+        .position(|entry| entry.code == 102)
+        .map_or(entries.len(), |offset| start + 1 + offset);
+    Some(start..end)
+}
+
+/// The vertex ids of a `VERTEXIDENTIFIER` group (key included) for a polyline
+/// of `vertex_count` vertices; `None` unless the group is binary chunks
+/// holding exactly the count plus one followed by one id per vertex.
+fn decode_vertex_identifiers(
+    group: &[crate::objects::XRecordEntry],
+    vertex_count: usize,
+) -> Option<Vec<i32>> {
+    use crate::objects::XRecordValue;
+    if vertex_count == 0 || group.len() < 2 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for entry in &group[1..] {
+        match &entry.value {
+            XRecordValue::Chunk(chunk) => bytes.extend_from_slice(chunk),
+            _ => return None,
+        }
+    }
+    if bytes.len() != (vertex_count + 1) * 4 {
+        return None;
+    }
+    let values: Vec<i32> = bytes
+        .chunks_exact(4)
+        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    (usize::try_from(values[0]).ok() == Some(vertex_count + 1)).then(|| values[1..].to_vec())
 }
 
 /// The DXF class name an entity is declared under in the CLASSES section.
@@ -4970,5 +5100,114 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// AWE (T632): a polyline with `count` vertices whose round-trip record
+    /// holds `ids` (`declared` as the leading count), as a 2004 save keeps it.
+    fn vertex_identifier_case(count: usize, declared: i32, ids: &[i32]) -> (CadDocument, Handle) {
+        use crate::entities::{EntityType, LwPolyline, LwVertex};
+        use crate::objects::{ObjectType, XRecordEntry, XRecordValue};
+        let mut doc = CadDocument::new();
+        let mut polyline = LwPolyline::new();
+        for i in 0..count {
+            polyline.add_vertex(LwVertex::from_coords(i as f64 * 10.0, (i % 2) as f64));
+        }
+        let owner = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+        let record = doc.ensure_xrecord(owner, ROUNDTRIP_RECORD);
+        let mut bytes = declared.to_le_bytes().to_vec();
+        for id in ids {
+            bytes.extend_from_slice(&id.to_le_bytes());
+        }
+        if let Some(ObjectType::XRecord(xrecord)) = doc.objects.get_mut(&record) {
+            xrecord.entries = vec![
+                XRecordEntry::string(102, VERTEX_IDENTIFIER_KEY),
+                XRecordEntry::new(310, XRecordValue::Chunk(bytes)),
+            ];
+        }
+        (doc, owner)
+    }
+
+    fn saved_polyline(
+        doc: &mut CadDocument,
+        version: DxfVersion,
+        owner: Handle,
+    ) -> (Vec<i32>, bool, CadDocument) {
+        use crate::entities::EntityType;
+        use crate::DwgReader;
+        use std::io::Cursor;
+        doc.version = version;
+        let back = DwgReader::from_stream(Cursor::new(DwgWriter::write_to_vec(doc).unwrap()))
+            .read()
+            .unwrap();
+        let Some(EntityType::LwPolyline(polyline)) = back.get_entity(owner) else {
+            panic!("polyline {owner:?} read back");
+        };
+        let ids = polyline.vertices.iter().map(|v| v.vertex_id).collect();
+        let has_record = roundtrip_record_of(&back, owner).is_some();
+        (ids, has_record, back)
+    }
+
+    #[test]
+    fn vertex_identifier_record_becomes_vertex_ids_on_r2010_plus_saves() {
+        for version in [DxfVersion::AC1024, DxfVersion::AC1027, DxfVersion::AC1032] {
+            let (mut doc, owner) = vertex_identifier_case(4, 5, &[0, 18, 19, 0]);
+            let (ids, has_record, back) = saved_polyline(&mut doc, version, owner);
+            assert_eq!(ids, vec![0, 18, 19, 0], "{version:?}");
+            assert!(!has_record, "{version:?}: record dropped");
+            assert_eq!(
+                back.extension_dictionary_handle(owner),
+                None,
+                "{version:?}: empty extension dictionary dropped"
+            );
+            // The document being saved keeps its record (the save works on a copy).
+            assert!(roundtrip_record_of(&doc, owner).is_some());
+        }
+    }
+
+    #[test]
+    fn vertex_identifier_record_stays_on_pre_r2010_saves_and_when_it_does_not_fit() {
+        for version in [DxfVersion::AC1018, DxfVersion::AC1021] {
+            let (mut doc, owner) = vertex_identifier_case(4, 5, &[0, 18, 19, 0]);
+            let (ids, has_record, _) = saved_polyline(&mut doc, version, owner);
+            assert_eq!(ids, vec![0, 0, 0, 0], "{version:?}: no ids before R2010");
+            assert!(has_record, "{version:?}: record kept");
+        }
+        // Five vertices now, the record still describes four: left as it is.
+        let (mut doc, owner) = vertex_identifier_case(5, 5, &[0, 18, 19, 0]);
+        let (ids, has_record, _) = saved_polyline(&mut doc, DxfVersion::AC1032, owner);
+        assert_eq!(ids, vec![0; 5]);
+        assert!(has_record);
+        // Leading count that does not match the ids that follow.
+        let (mut doc, owner) = vertex_identifier_case(4, 4, &[0, 18, 19, 0]);
+        let (ids, has_record, _) = saved_polyline(&mut doc, DxfVersion::AC1032, owner);
+        assert_eq!(ids, vec![0; 4]);
+        assert!(has_record);
+    }
+
+    #[test]
+    fn vertex_identifier_group_leaves_the_rest_of_the_record() {
+        use crate::objects::{ObjectType, XRecordEntry};
+        let (mut doc, owner) = vertex_identifier_case(4, 5, &[5, 6, 0, 0]);
+        let record = roundtrip_record_of(&doc, owner).unwrap();
+        if let Some(ObjectType::XRecord(xrecord)) = doc.objects.get_mut(&record) {
+            xrecord
+                .entries
+                .push(XRecordEntry::string(102, "OTHERGROUP"));
+            xrecord.entries.push(XRecordEntry::int16(70, 3));
+        }
+        let (ids, has_record, back) = saved_polyline(&mut doc, DxfVersion::AC1032, owner);
+        assert_eq!(ids, vec![5, 6, 0, 0]);
+        assert!(has_record);
+        let record = roundtrip_record_of(&back, owner).unwrap();
+        let Some(ObjectType::XRecord(xrecord)) = back.objects.get(&record) else {
+            panic!("record read back");
+        };
+        assert_eq!(
+            xrecord.entries,
+            vec![
+                XRecordEntry::string(102, "OTHERGROUP"),
+                XRecordEntry::int16(70, 3)
+            ]
+        );
     }
 }

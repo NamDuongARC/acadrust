@@ -98,9 +98,10 @@ pub struct SectionWriter<'a, W: DxfStreamWriter> {
     /// and every handle that belongs to them (see `orphan_dimension_blocks`).
     skipped_blocks: HashSet<Handle>,
     skipped_handles: HashSet<Handle>,
-    /// AWE (T126/G4): version of the DWG the document was read from, if any
-    /// (set with `source_dwg_context`, without its fallback).
-    document_dwg_source_version: Option<DxfVersion>,
+    /// AWE (T126/G4): version of the file the document was read from, if any
+    /// (set with `source_dwg_context`, without its fallback). AWE (T637): DWG
+    /// or DXF ([`CadDocument::file_source_version`]).
+    document_file_source_version: Option<DxfVersion>,
     /// AWE (T591): unknown objects read from DWG (no DXF groups) written as
     /// `ACAD_PROXY_OBJECT`, by handle (see `unknown_object_proxy`).
     unknown_object_proxies: HashMap<Handle, crate::objects::ProxyObject>,
@@ -346,7 +347,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             source_dwg_context: None,
             skipped_blocks: HashSet::new(),
             skipped_handles: HashSet::new(),
-            document_dwg_source_version: None,
+            document_file_source_version: None,
             unknown_object_proxies: HashMap::new(),
             proxy_class_numbers: HashMap::new(),
             omitted_handles: HashSet::new(),
@@ -363,7 +364,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             document.dwg_source_version.unwrap_or(document.version),
             document.maintenance_version,
         ));
-        self.document_dwg_source_version = document.dwg_source_version;
+        self.document_file_source_version = document.file_source_version();
         self.assoc_upgrade =
             crate::io::dwg::dwg_stream_writers::object_writer::associative::AssocUpgrade::build(
                 document,
@@ -7358,12 +7359,22 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 // keeps 2. Adding one wrote 3, and AutoCAD 2023 then expects
                 // the newer field set ("expected group code 290") and discards
                 // the whole DXF.
+                // AWE (T637): the other way round, as T319 in the DWG writer:
+                // a record read from an R2013+ DWG or DXF holds the stored
+                // value minus one, so a DXF below R2013 writes it plus one.
                 let source_pre_r2013 = self
-                    .document_dwg_source_version
+                    .document_file_source_version
                     .is_some_and(|v| v < DxfVersion::AC1027);
+                let source_r2013_plus = self
+                    .document_file_source_version
+                    .is_some_and(|v| v >= DxfVersion::AC1027);
                 if source_pre_r2013 && self.dxf_version >= DxfVersion::AC1027 {
                     let mut base = value.base.clone();
                     base.class_version -= 1;
+                    self.write_render_settings_dxf(&base, false, false)?;
+                } else if source_r2013_plus && self.dxf_version < DxfVersion::AC1027 {
+                    let mut base = value.base.clone();
+                    base.class_version += 1;
                     self.write_render_settings_dxf(&base, false, false)?;
                 } else {
                     self.write_render_settings_dxf(&value.base, false, false)?;

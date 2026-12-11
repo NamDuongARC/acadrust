@@ -1431,6 +1431,14 @@ pub struct CadDocument {
     /// `None` when not loaded from DWG (new/DXF).
     pub dwg_source_version: Option<DxfVersion>,
 
+    /// AWE (T637): DXF version this document was read from (set by the DXF
+    /// reader). `None` when not loaded from DXF (new/DWG). Readers keep some
+    /// class versions relative to the file's version (the render settings
+    /// family); writers use [`file_source_version`](Self::file_source_version)
+    /// to write back the value the source file held.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub dxf_source_version: Option<DxfVersion>,
+
     /// Embedded preview/thumbnail image. Populated by the DWG reader from the
     /// file's preview section; the DWG writer embeds it when `Some` and emits an
     /// empty preview when `None`. Not part of DXF.
@@ -1706,6 +1714,7 @@ impl CadDocument {
             truncated_block_lists: Vec::new(),
             dimstyle_control_lists: None,
             dwg_source_version: None,
+            dxf_source_version: None,
             preview: None,
             acis_sab_handles: Vec::new(),
             raw_acds_data: None,
@@ -1834,6 +1843,12 @@ impl CadDocument {
             self.header.current_layer_handle = layer_handle;
         }
         Ok(layer_handle)
+    }
+
+    /// AWE (T637): version of the file this document was read from, DWG or
+    /// DXF; `None` for a document built in memory.
+    pub fn file_source_version(&self) -> Option<DxfVersion> {
+        self.dwg_source_version.or(self.dxf_source_version)
     }
 
     /// Whether writing this document to `target` would lose or corrupt data

@@ -55,8 +55,10 @@ impl<'a> DwgObjectWriter<'a> {
         // 2018 or 2004; that application could not read the object
         // (`eDwgObjectImproperlyRead`), dropped the WIPEOUTs read after it
         // (`eWrongObjectType`) and needed RECOVER for the file.
+        // AWE (T637): a DXF read applies the same step, so the source is the
+        // file read, DWG or DXF.
         let rapid_rt_from_r2013 =
-            self.document.dwg_source_version == Some(crate::types::DxfVersion::AC1027);
+            self.document.file_source_version() == Some(crate::types::DxfVersion::AC1027);
         let class_version = if rapid_rt && rapid_rt_from_r2013 {
             value.class_version - 1
         } else if rapid_rt {
@@ -464,9 +466,13 @@ impl<'a> DwgObjectWriter<'a> {
                 // that value when it saves such a drawing as R2013+ (c001: 2 in
                 // the 2004 file and in AutoCAD's 2018 copy); adding one wrote 3,
                 // and AutoCAD 2023 refuses a drawing with that record.
+                // AWE (T637): the DXF reader lowers it the same way for an
+                // R2013+ DXF, so both steps below go by the file read, DWG or
+                // DXF. A drawing read from an AWE DXF 2018 and saved as DWG
+                // 2004 wrote 1 and AutoCAD refused it (w0050, ErrorStatus=53).
                 let source_pre_r2013 = self
                     .document
-                    .dwg_source_version
+                    .file_source_version()
                     .is_some_and(|v| v < crate::types::DxfVersion::AC1027);
                 // AWE (T319): the other way round, a record read from an R2013+
                 // file holds the stored value minus one, and a save below R2013
@@ -476,7 +482,7 @@ impl<'a> DwgObjectWriter<'a> {
                 // only this object makes it open.
                 let source_r2013_plus = self
                     .document
-                    .dwg_source_version
+                    .file_source_version()
                     .is_some_and(|v| v >= crate::types::DxfVersion::AC1027);
                 if source_pre_r2013 && self.version.r2013_plus(self.dxf_version) {
                     let mut base = value.base.clone();

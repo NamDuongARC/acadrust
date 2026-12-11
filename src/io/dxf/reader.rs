@@ -201,6 +201,8 @@ impl DxfReader {
         // case after parsing prevents duplicate handles in written output
         // (issue #51 comment by Apicqq).
         let default_entry_handles = snapshot_default_entry_handles(&document);
+        // AWE (T632): DXF names of the CLASSES section in file order.
+        let mut file_classes: Vec<String> = Vec::new();
 
         // Read all sections
         let failsafe = self.config.failsafe;
@@ -307,7 +309,9 @@ impl DxfReader {
                         let decoded_before = decoded_source_records;
                         let result = match section_name.as_str() {
                             "HEADER" => self.read_header_section(&mut document),
-                            "CLASSES" => self.read_classes_section(&mut document),
+                            "CLASSES" => {
+                                self.read_classes_section(&mut document, &mut file_classes)
+                            }
                             "TABLES" => self.read_tables_section(
                                 &mut document,
                                 &mut decoded_source_records,
@@ -387,6 +391,8 @@ impl DxfReader {
         // Post-read resolution: advance the allocator past every file-sourced
         // identity before re-handling surviving defaults, then assign owners
         // and repair cross-references.
+        remap_proxy_class_numbers(&mut document, &file_classes);
+        document.dxf_source_version = Some(document.version);
         document.synchronize_handle_allocator();
         rehandle_colliding_default_entries(&mut document, &default_entry_handles);
         document.resolve_references();
@@ -463,9 +469,14 @@ impl DxfReader {
     }
 
     /// Read the CLASSES section
-    fn read_classes_section(&mut self, document: &mut CadDocument) -> Result<()> {
+    fn read_classes_section(
+        &mut self,
+        document: &mut CadDocument,
+        file_classes: &mut Vec<String>,
+    ) -> Result<()> {
         let mut section_reader = SectionReader::new(&mut self.reader);
-        section_reader.read_classes(document)
+        *file_classes = section_reader.read_classes_in_file_order(document)?;
+        Ok(())
     }
 
     /// Read the TABLES section
@@ -954,6 +965,69 @@ fn rewire_dangling_layout_block_records(document: &mut CadDocument) {
 /// The record itself stores only a description (group 3); the style's name is
 /// its key in ACAD_MLEADERSTYLE. The reader first takes group 3 as the name, so
 /// a style whose description differs from its name came back misnamed.
+/// AWE (T632): give proxies the number their class has in the document.
+///
+/// A proxy's 91 is its class's position in the file's CLASSES section
+/// (`500 + index`), but the document numbers the classes it read on top of
+/// the default classes and merges duplicate names, so the two numberings
+/// differ (w0050, an Architectural Desktop drawing: 36 apart). Kept as
+/// read, the number named another class once saved: an AEC proxy became
+/// `ACSH_FILLET_CLASS` in AWE's 2004 save of AWE's own DXF, and the
+/// reference application hung opening that file. Numbers outside the file's
+/// classes, or of a class the document lacks, stay as read.
+fn remap_proxy_class_numbers(document: &mut CadDocument, file_classes: &[String]) {
+    if file_classes.is_empty() {
+        return;
+    }
+    let number_of = |class_id: i32| -> Option<i32> {
+        let index = usize::try_from(class_id.checked_sub(500)?).ok()?;
+        let name = file_classes.get(index)?;
+        if name.is_empty() {
+            return None;
+        }
+        document
+            .classes
+            .get_by_name(name)
+            .map(|class| i32::from(class.class_number))
+    };
+    let objects: Vec<(Handle, i32)> = document
+        .objects
+        .iter()
+        .filter_map(|(handle, object)| match object {
+            crate::objects::ObjectType::ProxyObject(proxy) => number_of(proxy.class_id)
+                .filter(|number| *number != proxy.class_id)
+                .map(|number| (*handle, number)),
+            _ => None,
+        })
+        .collect();
+    let entities: Vec<(Handle, i32)> = document
+        .entities()
+        .filter_map(|entity| match entity {
+            EntityType::Extended(extended) => match &extended.data {
+                crate::entities::ExtendedEntityData::Proxy(proxy) => number_of(proxy.class_id)
+                    .filter(|number| *number != proxy.class_id)
+                    .map(|number| (extended.common.handle, number)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    for (handle, number) in objects {
+        if let Some(crate::objects::ObjectType::ProxyObject(proxy)) =
+            document.objects.get_mut(&handle)
+        {
+            proxy.class_id = number;
+        }
+    }
+    for (handle, number) in entities {
+        if let Some(EntityType::Extended(extended)) = document.get_entity_mut(handle) {
+            if let crate::entities::ExtendedEntityData::Proxy(proxy) = &mut extended.data {
+                proxy.class_id = number;
+            }
+        }
+    }
+}
+
 fn name_multileader_styles(document: &mut CadDocument) {
     let mut names: Vec<(Handle, String)> = Vec::new();
     for object in document.objects.values() {
