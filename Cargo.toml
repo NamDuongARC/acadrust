@@ -958,3 +958,11 @@ codegen-units = 1
 # AWE: standalone workspace root so the vendored crate builds and tests inside
 # the AWE CAD repo without joining the root workspace. See AWE-CHANGES.md.
 [workspace]
+
+[[test]]
+name = "dxf_header_vars_t708"
+path = "tests/dxf_header_vars_t708.rs"
+
+[[test]]
+name = "xrecord_null_references_t714"
+path = "tests/xrecord_null_references_t714.rs"

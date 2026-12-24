@@ -804,3 +804,39 @@ with AWE's 2018 save. No customer drawing is in the tests
 | `src/objects/sort_entities_table.rs` | New `entries_for_save_in(exists)`: `entries_for_save` without an entry whose entity is null or not in the drawing, or whose sort handle is its own entity handle. Unit test `entries_for_save_in_drop_missing_and_self_keyed_entities`. | w0085 `*Model_Space` table: 4 244 entries, 1 640 naming handles that are no entity, 2 keyed by their own entity. The reference application's 2018 save keeps the other 2 602, same order (AUDIT 4, as the source); AWE's 2018 DWG keeps all (AUDIT 6, two errors with no message line). A self-keyed entry is the default key: AWE's draw-order reader already ignores it. |
 | `src/objects/sort_entities_table.rs`, `src/io/dwg/dwg_stream_writers/object_writer/objects.rs` | New `entries_to_write(document, also)`: an entity counts only when the entity list of the table's block record holds it (owner handle when the record lists nothing). `SORTENTSTABLE` writes it. | As above. Build `348d2ea6` (existence only) and `728cfc4a` (owner handle) both left 3 874 entries, AUDIT 6: the 1 272 entities are owned by model space but its entity list does not hold them (unlisted, T581). Only the list matches the reference application's 2 602. |
 | `src/io/dxf/writer/section_writer.rs` | Same in DXF (`write_sort_entities_table` takes the document), also requiring the entity among the handles the file holds. | DXF already reported 4 (the DXF reader of the reference application ignores those entries); written the same way so both formats carry the same table. |
+
+## T708 (DXF header variables the writer left out)
+
+Comments carry `AWE (T708)`. Names and group codes follow the public DXF
+reference (HEADER section) and the reader already in this crate. Not yet
+compared with the reference application's DXFOUT: the unit of `$CHAMFERD` and
+the first version that carries `$DIMASSOC`.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dxf/writer/section_writer.rs` (`write_header`) | Writes `$LIMCHECK`, `$CHAMFERC`, `$CHAMFERD`, `$CMLJUST`, `$CMLSCALE`, `$USERI1`-`5`, `$USERR1`-`5`; `$DIMASSOC` (group 280) since AC1018. | The reader knew them, the writer did not: DWG → DXF lost them. |
+| `src/io/dxf/writer/section_writer.rs` (`write_header`) | Writes `$DIMAZIN`, `$DIMALTRND`, `$DIMUPT`; `$DIMTXTDIRECTION` since AC1024. | The header holds the values in use, which can differ from the current dimension style; left out, they came back as defaults. |
+| `tests/dxf_header_vars_t708.rs` | `variables_are_written_and_read_back`, `newer_variables_stay_out_of_older_files`. | |
+
+## T714 (null references in an XRECORD)
+
+Comments carry `AWE (T714)`. 1 drawing of AC1015, 25 of AC1018 and 53 of AC1032
+(repository fixtures and T717 files) were read with a script: none of their
+XRECORDs has a reference list, handles (330-369 and 390) are in the payload only. The list
+comes from files this crate wrote.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/dwg_stream_readers/object_reader/objects.rs` (`read_xrecord`) | A null reference is kept when the 330-369 value at the same index is null in the payload; any other null still ends the list. Tests there and in `tests/xrecord_null_references_t714.rs`. | A layer state names a removed layer with a null 330: the list was cut at that entry, and an untouched record was saved with the shorter list. |
+
+## T719 (color book name of a gradient stop in DXF)
+
+Comments carry `AWE (T719)`. Group 431 was measured on the reference
+application (T717): `BOOK$COLOR` after the 421 of the stop. Only the name is
+kept; the crate has no color book data.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dxf/reader/section_reader.rs` (HATCH, 450 block) | 431 goes to `book_name` and `color_name` of the last stop. | It ended the gradient block, so the name was lost, and so were the later stops and the 470 gradient name. |
+| `src/io/dxf/writer/section_writer.rs` (`write_hatch_gradient`) | Writes 431 after 421 when the stop has a name. | DWG → DXF lost it; the DWG side already kept it. |
+| `tests/hatch_gradient_dxf_tags.rs` | `color_book_name_is_read_with_its_stop`, `dxf_keeps_gradient_color_book_names`. | |

@@ -1576,9 +1576,18 @@ pub fn read_xrecord(reader: &mut DwgMergedReader) -> XRecordData {
     let (mut entries, entries_complete) =
         decode_xrecord_entries(&raw_data, reader.dxf_version() >= DxfVersion::AC1021);
     let mut object_references = Vec::new();
+    // AWE (T714): a null reference is a value when the entry it translates (the
+    // 330-369 entry at the same index) is null in the payload as well. Any other
+    // null is padding, or a stream shorter than the payload, and ends the list.
+    let inline_nulls: Vec<bool> = entries
+        .iter()
+        .filter(|entry| (330..=369).contains(&entry.code))
+        .map(|entry| entry.value.as_handle() == Some(Handle::NULL))
+        .collect();
     while reader.handle_remaining_bits() >= 8 {
         let (handle, reference_type) = reader.read_typed_handle();
-        if handle == 0 {
+        let null_value = inline_nulls.get(object_references.len()) == Some(&true);
+        if handle == 0 && (!null_value || reader.has_error()) {
             break;
         }
         let kind = match reference_type {
@@ -1896,7 +1905,12 @@ mod tests {
         f(&mut writer);
         let data = writer.merge();
         let hsb = writer.handle_start_bits();
-        DwgMergedReader::new(data, dxf, hsb)
+        let mut reader = DwgMergedReader::new(data, dxf, hsb);
+        if dxf >= DxfVersion::AC1021 {
+            // Three streams: the caller locates the handles.
+            reader.setup_text_and_handle(hsb);
+        }
+        reader
     }
 
     #[test]
@@ -2053,6 +2067,85 @@ mod tests {
         let xr = read_xrecord(&mut r);
         assert_eq!(xr.cloning_flags, 0);
         assert_eq!(xr.data_size, 0);
+    }
+
+    /// AWE (T714): payload of `(code, handle)` pairs and its reference stream.
+    fn read_references(payload: &[(i16, u64)], refs: &[u64]) -> Vec<XRecordData> {
+        let mut raw = Vec::new();
+        for (code, handle) in payload {
+            raw.extend_from_slice(&code.to_le_bytes());
+            raw.extend_from_slice(&handle.to_le_bytes());
+        }
+        [
+            (DwgVersion::AC15, DxfVersion::AC1015),
+            (DwgVersion::AC18, DxfVersion::AC1018),
+            (DwgVersion::AC24, DxfVersion::AC1032),
+        ]
+        .into_iter()
+        .map(|(v, d)| {
+            let mut r = make_reader(v, d, |w| {
+                w.write_bit_long(raw.len() as i32);
+                for b in &raw {
+                    w.write_byte(*b);
+                }
+                w.write_bit_short(1);
+                for h in refs {
+                    w.write_handle(DwgReferenceType::SoftPointer, *h);
+                }
+            });
+            read_xrecord(&mut r)
+        })
+        .collect()
+    }
+
+    fn check_references(payload: &[(i16, u64)], refs: &[u64], expected: &[u64]) {
+        for x in read_references(payload, refs) {
+            let got: Vec<u64> = x
+                .object_references
+                .iter()
+                .map(|r| r.handle.value())
+                .collect();
+            assert_eq!(got, expected, "{payload:?} {refs:?}");
+            let values: Vec<(i16, u64)> = x
+                .entries
+                .iter()
+                .map(|e| (e.code as i16, e.value.as_handle().unwrap().value()))
+                .collect();
+            assert_eq!(values, payload, "{payload:?} {refs:?}");
+            assert!(x.entries_complete);
+        }
+    }
+
+    #[test]
+    fn xrecord_null_references_do_not_end_the_list() {
+        for handles in [
+            &[0, 0x20, 0x21][..],
+            &[0x20, 0, 0x21],
+            &[0x20, 0x21, 0],
+            &[0x20, 0, 0, 0, 0x21],
+            &[0, 0],
+            &[0x20, 0x21, 0x22],
+        ] {
+            let payload: Vec<(i16, u64)> = handles.iter().map(|h| (330, *h)).collect();
+            check_references(&payload, handles, handles);
+        }
+        // 390 is in the payload only: it takes no place in the list.
+        check_references(
+            &[(330, 0), (331, 0x16), (390, 0x0F), (330, 0x20), (331, 0x16)],
+            &[0, 0x16, 0x20, 0x16],
+            &[0, 0x16, 0x20, 0x16],
+        );
+    }
+
+    #[test]
+    fn xrecord_reference_list_shorter_than_the_payload() {
+        // No list at all, as the reference application writes it.
+        check_references(&[(330, 0), (331, 0x16), (330, 0x20)], &[], &[]);
+        check_references(&[(330, 0x20), (330, 0), (330, 0x21)], &[0x20], &[0x20]);
+        // A zero that translates a non-null value is padding; the value stays.
+        check_references(&[(330, 0x20), (330, 0x21)], &[0x20, 0], &[0x20]);
+        // Zeros past the last value are not references.
+        check_references(&[(330, 0)], &[0, 0, 0, 0], &[0]);
     }
 
     #[test]

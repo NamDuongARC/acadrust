@@ -65,6 +65,67 @@ fn aci_alone_is_kept() {
     assert_eq!(second_stop_color(&doc), Color::from_index(7));
 }
 
+/// AWE (T719): 431 is the color book name of its stop; it neither ends the
+/// block nor changes the color.
+#[test]
+fn color_book_name_is_read_with_its_stop() {
+    let doc = read_dxf(gradient_hatch(
+        "463\n1\n63\n7\n421\n1193046\n431\nBOOK A$C 20\n",
+    ));
+    let Some(EntityType::Hatch(hatch)) = doc.entities().next() else {
+        panic!("hatch");
+    };
+    let g = &hatch.gradient_color;
+    assert_eq!(g.name, "LINEAR", "470 follows 431");
+    assert_eq!(g.colors.len(), 2);
+    assert_eq!(g.colors[0].book_name, None);
+    assert_eq!(g.colors[1].book_name.as_deref(), Some("BOOK A"));
+    assert_eq!(g.colors[1].color_name.as_deref(), Some("C 20"));
+    assert_eq!(
+        g.colors[1].color,
+        Color::Rgb {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56
+        }
+    );
+}
+
+/// AWE (T719): written back, ASCII and binary.
+#[test]
+fn dxf_keeps_gradient_color_book_names() {
+    use acadrust::DxfWriter;
+    let doc = read_dxf(gradient_hatch(
+        "463\n1\n63\n7\n421\n1193046\n431\nBOOK A$C 20\n",
+    ));
+    for binary in [false, true] {
+        let mut out = Cursor::new(Vec::new());
+        let writer = if binary {
+            DxfWriter::new_binary(&doc)
+        } else {
+            DxfWriter::new(&doc)
+        };
+        writer.write_to_writer(&mut out).unwrap();
+        let back = read_dxf(out.into_inner());
+        let colors = back
+            .entities()
+            .find_map(|entity| match entity {
+                EntityType::Hatch(hatch) => Some(hatch.gradient_color.colors.clone()),
+                _ => None,
+            })
+            .expect("hatch");
+        assert_eq!(colors[0].book_name, None, "binary {binary}");
+        assert_eq!(
+            (
+                colors[1].book_name.as_deref(),
+                colors[1].color_name.as_deref()
+            ),
+            (Some("BOOK A"), Some("C 20")),
+            "binary {binary}"
+        );
+    }
+}
+
 #[test]
 fn dwg_keeps_gradient_color_book_names() {
     use acadrust::entities::hatch::GradientColorEntry;

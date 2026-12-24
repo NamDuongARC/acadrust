@@ -16125,6 +16125,13 @@ impl<'a> SectionReader<'a> {
                                     entry.color = Color::from_true_color_value(rgb);
                                 }
                             }
+                            // AWE (T719): color book name of the stop, `BOOK$COLOR`.
+                            431 => {
+                                if let Some(entry) = hatch.gradient_color.colors.last_mut() {
+                                    (entry.book_name, entry.color_name) =
+                                        crate::io::dxf::split_color_book_name(&gp.value_string);
+                                }
+                            }
                             470 => hatch.gradient_color.name = gp.value_string.clone(),
                             _ => {
                                 self.reader.push_back(gp);
@@ -22931,10 +22938,13 @@ mod tests {
 
         let mut doc = CadDocument::new();
         let h = crate::types::Handle::new(0xC1);
-        doc.objects.insert(
-            h,
-            ObjectType::SpatialFilter(crate::objects::SpatialFilter::new()),
-        );
+        // The writer leaves out a filter without a boundary (T610).
+        let mut filter = crate::objects::SpatialFilter::new();
+        filter.boundary_points = vec![
+            crate::types::Vector2::new(0.0, 0.0),
+            crate::types::Vector2::new(1.0, 1.0),
+        ];
+        doc.objects.insert(h, ObjectType::SpatialFilter(filter));
         let bytes = crate::io::dxf::writer::DxfWriter::new(&doc)
             .write_to_vec()
             .unwrap();

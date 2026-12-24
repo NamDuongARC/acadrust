@@ -701,6 +701,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             w.write_double(20, v.y)
         })?;
 
+        // AWE (T708)
+        self.write_header_variable("$LIMCHECK", |w| {
+            w.write_i16(70, if hdr.limit_check { 1 } else { 0 })
+        })?;
+
         // === Drawing modes ===
         self.write_header_variable("$ORTHOMODE", |w| {
             w.write_i16(70, if hdr.ortho_mode { 1 } else { 0 })
@@ -727,6 +732,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.write_header_variable("$FILLETRAD", |w| w.write_double(40, hdr.fillet_radius))?;
         self.write_header_variable("$CHAMFERA", |w| w.write_double(40, hdr.chamfer_distance_a))?;
         self.write_header_variable("$CHAMFERB", |w| w.write_double(40, hdr.chamfer_distance_b))?;
+        // AWE (T708): CHAMFERC, CHAMFERD as read (no angle conversion either way).
+        self.write_header_variable("$CHAMFERC", |w| w.write_double(40, hdr.chamfer_length))?;
+        self.write_header_variable("$CHAMFERD", |w| w.write_double(40, hdr.chamfer_angle))?;
         self.write_header_variable("$SKETCHINC", |w| w.write_double(40, hdr.sketch_increment))?;
         self.write_header_variable("$SKPOLY", |w| w.write_i16(70, hdr.sketch_type.clamp(0, 2)))?;
         // SKTOLERANCE is application state, not a portable DXF header variable.
@@ -734,6 +742,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             w.write_string(7, &hdr.current_text_style_name)
         })?;
         self.write_header_variable("$CMLSTYLE", |w| w.write_string(2, &hdr.multiline_style))?;
+        // AWE (T708)
+        self.write_header_variable("$CMLJUST", |w| w.write_i16(70, hdr.multiline_justification))?;
+        self.write_header_variable("$CMLSCALE", |w| w.write_double(40, hdr.multiline_scale))?;
         // $CTABLESTYLE / $CMLEADERSTYLE are only written when they differ
         // from the "Standard" default: BricsCAD (V20) does not write them
         // itself and its audit reports them as unknown system variables,
@@ -813,6 +824,18 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.write_header_variable("$HYPERLINKBASE", |w| w.write_string(1, base))?;
             }
         }
+
+        // AWE (T708): USERI1-5, USERR1-5.
+        self.write_header_variable("$USERI1", |w| w.write_i16(70, hdr.user_int1))?;
+        self.write_header_variable("$USERI2", |w| w.write_i16(70, hdr.user_int2))?;
+        self.write_header_variable("$USERI3", |w| w.write_i16(70, hdr.user_int3))?;
+        self.write_header_variable("$USERI4", |w| w.write_i16(70, hdr.user_int4))?;
+        self.write_header_variable("$USERI5", |w| w.write_i16(70, hdr.user_int5))?;
+        self.write_header_variable("$USERR1", |w| w.write_double(40, hdr.user_real1))?;
+        self.write_header_variable("$USERR2", |w| w.write_double(40, hdr.user_real2))?;
+        self.write_header_variable("$USERR3", |w| w.write_double(40, hdr.user_real3))?;
+        self.write_header_variable("$USERR4", |w| w.write_double(40, hdr.user_real4))?;
+        self.write_header_variable("$USERR5", |w| w.write_double(40, hdr.user_real5))?;
 
         // === Point display ===
         self.write_header_variable("$PDMODE", |w| w.write_i16(70, hdr.point_display_mode))?;
@@ -989,6 +1012,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.write_header_variable("$DIMALTTZ", |w| {
             w.write_i16(70, hdr.dim_alt_tolerance_zero_tight)
         })?;
+        // AWE (T708): DIMAZIN, DIMALTRND, DIMUPT were read but not written.
+        self.write_header_variable("$DIMAZIN", |w| w.write_i16(70, hdr.dim_alt_zero_suppression))?;
+        self.write_header_variable("$DIMALTRND", |w| w.write_double(40, hdr.dim_alt_rounding))?;
+        self.write_header_variable("$DIMUPT", |w| {
+            w.write_i16(70, if hdr.dim_user_positioned_text { 1 } else { 0 })
+        })?;
         self.write_header_variable("$DIMATFIT", |w| w.write_i16(70, hdr.dim_fit))?;
         self.write_header_variable("$DIMDSEP", |w| {
             w.write_i16(70, hdr.dim_decimal_separator as i16)
@@ -998,6 +1027,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.write_header_variable("$DIMLWD", |w| w.write_i16(70, hdr.dim_line_weight))?;
         self.write_header_variable("$DIMLWE", |w| w.write_i16(70, hdr.dim_ext_line_weight))?;
         self.write_header_variable("$DIMTFAC", |w| w.write_double(40, hdr.dim_tolerance_scale))?;
+        // AWE (T708): $DIMASSOC belongs to the 2004 header group (as in a DWG).
+        if self.dxf_version >= DxfVersion::AC1018 {
+            self.write_header_variable("$DIMASSOC", |w| {
+                w.write_byte(280, hdr.dimension_associativity.clamp(0, 2) as u8)
+            })?;
+        }
         if self.dxf_version >= DxfVersion::AC1021 {
             self.write_header_variable("$DIMFXL", |w| {
                 w.write_double(40, hdr.dim_fixed_ext_line_length)
@@ -1017,6 +1052,13 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.write_header_variable("$DIMTFILL", |w| w.write_i16(70, hdr.dim_text_fill))?;
             self.write_header_variable("$DIMTFILLCLR", |w| {
                 w.write_i16(70, hdr.dim_text_fill_color.approximate_index())
+            })?;
+        }
+
+        // AWE (T708): in the header of a DWG since 2010.
+        if self.dxf_version >= DxfVersion::AC1024 {
+            self.write_header_variable("$DIMTXTDIRECTION", |w| {
+                w.write_i16(70, if hdr.dim_text_direction { 1 } else { 0 })
             })?;
         }
 
@@ -5392,6 +5434,13 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             if let Color::Rgb { r, g, b } = entry.color {
                 let rgb = ((r as i32) << 16) | ((g as i32) << 8) | b as i32;
                 self.writer.write_i32(421, rgb)?;
+            }
+            // AWE (T719): color book name of the stop.
+            if let Some(name) = crate::io::dxf::join_color_book_name(
+                entry.book_name.as_deref(),
+                entry.color_name.as_deref(),
+            ) {
+                self.writer.write_string(431, &name)?;
             }
         }
         self.writer.write_string(470, &gradient.name)?;
