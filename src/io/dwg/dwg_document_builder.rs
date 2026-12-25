@@ -1452,13 +1452,21 @@ impl DwgDocumentBuilder {
             // Down-saved dynamic definitions use an anonymous table name and
             // preserve their public name in AcDbDynamicBlockTrueName XData.
             // Restore it before deduplication and INSERT name resolution.
-            let true_name_app = parsed_entries.iter().find_map(|entry| match entry {
-                ParsedEntry::AppId(handle, data) if data.name == "AcDbDynamicBlockTrueName" => {
-                    Some(*handle)
-                }
-                _ => None,
-            });
-            if let Some(app) = true_name_app {
+            // AWE (T734): definitions with constraint parameters carry the name
+            // under AcDbDynamicBlockTrueName2 instead (cons-ac1018.dwg).
+            let true_name_apps: Vec<u64> = parsed_entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ParsedEntry::AppId(handle, data)
+                        if data.name == "AcDbDynamicBlockTrueName"
+                            || data.name == "AcDbDynamicBlockTrueName2" =>
+                    {
+                        Some(*handle)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !true_name_apps.is_empty() {
                 for entry in &mut parsed_entries {
                     if let ParsedEntry::Block(handle, data) = entry {
                         if !data.name.starts_with("*U") {
@@ -1467,7 +1475,9 @@ impl DwgDocumentBuilder {
                         let name = document
                             .eed_by_handle
                             .get(&Handle::from(*handle))
-                            .and_then(|records| records.iter().find(|(h, _)| *h == app))
+                            .and_then(|records| {
+                                records.iter().find(|(h, _)| true_name_apps.contains(h))
+                            })
                             .and_then(|(_, bytes)| {
                                 crate::io::dwg::eed_codec::decode_values(
                                     bytes,

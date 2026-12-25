@@ -554,8 +554,8 @@ impl<'a> DwgObjectWriter<'a> {
         self.write_assoc_handle(DwgReferenceType::HardPointer, dimension_dependency);
     }
 
-    fn write_constraint_node_data(&mut self, data: &AssocConstraintNodeData) {
-        match data {
+    fn write_constraint_node_data(&mut self, node: &AssocConstraintNode) {
+        match &node.data {
             AssocConstraintNodeData::None => {}
             AssocConstraintNodeData::Geometrical {
                 owner_id,
@@ -603,8 +603,10 @@ impl<'a> DwgObjectWriter<'a> {
                 datum_line_index,
             } => {
                 self.write_geometrical_constraint(*owner_id, *is_implied, *is_active);
-                if let Some(datum_line_index) = datum_line_index {
-                    self.writer.write_bit_long(*datum_line_index);
+                // AWE (T734): by class, as the reader; 0 names no node.
+                if has_datum_line_index(&node.class_name) {
+                    self.writer
+                        .write_bit_long(datum_line_index.unwrap_or_default());
                 }
             }
             AssocConstraintNodeData::Distance {
@@ -1008,7 +1010,7 @@ impl<'a> DwgObjectWriter<'a> {
                     for node in registered {
                         self.writer.write_variable_text(&node.class_name);
                         self.write_constraint_node_common(node);
-                        self.write_constraint_node_data(&node.data);
+                        self.write_constraint_node_data(node);
                     }
                 } else if let Some(first) = value.nodes.first() {
                     let registered: Vec<&AssocConstraintNode> = value
@@ -1050,7 +1052,7 @@ impl<'a> DwgObjectWriter<'a> {
                     }
                     for node in registered {
                         self.write_constraint_node_common(node);
-                        self.write_constraint_node_data(&node.data);
+                        self.write_constraint_node_data(node);
                     }
                 } else {
                     // R2013+ keeps the registry fields even when the group has

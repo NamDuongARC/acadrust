@@ -12278,8 +12278,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_double(21, tolerance.direction.y)?;
         self.writer.write_double(31, tolerance.direction.z)?;
 
-        // Tolerance text
-        self.writer.write_string(1, &tolerance.text)?;
+        // Tolerance text. Rows are separated by a line feed, written as `^J`:
+        // `\P` is an MTEXT code and would show up inside the frame.
+        self.writer.write_xrecord_string(1, &tolerance.text)?;
 
         Ok(())
     }

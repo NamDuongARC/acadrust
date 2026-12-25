@@ -1221,18 +1221,19 @@ pub struct Assoc2dConstraintGroup {
     pub work_plane: [Vector3; 3],
     pub dependency: Handle,
     pub actions: Vec<Handle>,
-    /// Id the group gives its next new node; above every id in use, deleted
-    /// ones included. Writers raise it past the largest id in `nodes`.
+    /// Last id the group gave to a node, deleted ones included: the files of
+    /// the reference application hold the largest id in use, not one past it
+    /// (AWE, T734). Writers raise it to the largest id in `nodes`.
     pub next_node_id: i32,
     pub nodes: Vec<AssocConstraintNode>,
 }
 
 impl Assoc2dConstraintGroup {
-    /// `next_node_id`, raised past every node id the group holds.
+    /// `next_node_id`, raised to the largest node id the group holds.
     pub fn effective_next_node_id(&self) -> i32 {
         self.nodes
             .iter()
-            .map(|node| node.node_id.saturating_add(1))
+            .map(|node| node.node_id)
             .fold(self.next_node_id, i32::max)
     }
 }
@@ -1480,6 +1481,17 @@ pub struct PersSubentManager {
     pub associative_step_count: i32,
     pub associative_subent_count: i32,
     pub values: Vec<i32>,
+}
+
+/// Whether a constraint node of `class_name` stores a datum line index after
+/// its common fields.
+///
+/// AWE (T734): both readers read it for `AcHorizontalConstraint` and
+/// `AcVerticalConstraint` and not for `AcParallelConstraint`, as the files of
+/// the reference application have it. The writers follow the class, not the
+/// `Option` in the model: a missing or extra value shifts every later node.
+pub(crate) fn has_datum_line_index(class_name: &str) -> bool {
+    !class_name.eq_ignore_ascii_case("AcParallelConstraint")
 }
 
 pub fn associative_canonical_name(name: &str) -> String {

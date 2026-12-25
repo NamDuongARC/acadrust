@@ -840,3 +840,16 @@ kept; the crate has no color book data.
 | `src/io/dxf/reader/section_reader.rs` (HATCH, 450 block) | 431 goes to `book_name` and `color_name` of the last stop. | It ended the gradient block, so the name was lost, and so were the later stops and the 470 gradient name. |
 | `src/io/dxf/writer/section_writer.rs` (`write_hatch_gradient`) | Writes 431 after 421 when the stop has a name. | DWG → DXF lost it; the DWG side already kept it. |
 | `tests/hatch_gradient_dxf_tags.rs` | `color_book_name_is_read_with_its_stop`, `dxf_keeps_gradient_color_book_names`. | |
+
+## T734 (nodes of a 2D constraint group)
+
+Comments carry `AWE (T734)`. Measured on the 45 groups of
+`tests/fixtures/acad/dynblocks/cons-ac1032.dwg` and the reference application's
+own DXF of it, and on the 9 definition groups of `cons-ac1018.dwg` (T735).
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/dwg_stream_writers/object_writer/associative.rs`, `src/io/dxf/writer/section_writer/associative.rs` | The datum line index of a constraint node is written by class (`has_datum_line_index`): always for `AcHorizontalConstraint` and `AcVerticalConstraint` (0 when the model has none), never for `AcParallelConstraint`. | The writers followed the `Option`, the readers follow the class: one `None` shifted every later node and the whole group was lost on the next read. |
+| `src/objects/associative.rs` (`effective_next_node_id`) | Raised to the largest node id instead of one past it. | Every measured group holds exactly the largest id (RECT: 34 with nodes 1-34, 27 deleted). A save to another version wrote 35. |
+| `src/io/dwg/dwg_document_builder.rs` (true names of anonymous definitions) | Also reads `AcDbDynamicBlockTrueName2`. | A DWG 2004 definition with constraint parameters is stored as `*U1` with its name under that application, so the block opened without its name (`cons-ac1018.dwg`). |
+| `tests/associative_constraint_group.rs` | `datum_line_index_follows_the_class_not_the_option`. | |

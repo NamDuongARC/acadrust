@@ -115,8 +115,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
-    fn write_constraint_data(&mut self, value: &AssocConstraintNodeData) -> Result<()> {
-        match value {
+    fn write_constraint_data(&mut self, node: &AssocConstraintNode) -> Result<()> {
+        match &node.data {
             AssocConstraintNodeData::None => {}
             AssocConstraintNodeData::Geometrical {
                 owner_id,
@@ -170,8 +170,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_i32(90, *owner_id)?;
                 self.writer.write_bool(290, *is_implied)?;
                 self.writer.write_bool(290, *is_active)?;
-                if let Some(datum_line_index) = datum_line_index {
-                    self.writer.write_i32(90, *datum_line_index)?;
+                // AWE (T734): by class, as the reader; 0 names no node.
+                if has_datum_line_index(&node.class_name) {
+                    self.writer
+                        .write_i32(90, datum_line_index.unwrap_or_default())?;
                 }
             }
             AssocConstraintNodeData::Distance {
@@ -940,7 +942,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                         self.writer.write_string(1, &node.class_name)?;
                         self.writer.write_handle(330, object.handle)?;
                         self.write_constraint_common(node)?;
-                        self.write_constraint_data(&node.data)?;
+                        self.write_constraint_data(node)?;
                     }
                     return Ok(());
                 }
@@ -963,7 +965,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 }
                 for node in registered {
                     self.write_constraint_common(node)?;
-                    self.write_constraint_data(&node.data)?;
+                    self.write_constraint_data(node)?;
                 }
             }
             AssociativeData::Variable(value) => {

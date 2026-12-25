@@ -4,7 +4,7 @@ use acadrust::objects::{
     Assoc2dConstraintGroup, AssocAction, AssocConstraintNode, AssocConstraintNodeData,
     AssociativeData, AssociativeObject, ObjectType,
 };
-use acadrust::types::Vector3;
+use acadrust::types::{DxfVersion, Vector3};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
 
 #[test]
@@ -364,4 +364,107 @@ fn axis_constraint_and_rigid_set_round_trip_in_dwg_and_dxf() {
     .read()
     .expect("read DXF");
     assert_axis_and_rigid_set(&dxf);
+}
+
+/// Horizontal without a datum line index, Parallel with one, then a node that
+/// shows whether the reader is still in step.
+fn document_with_wrong_datum_indexes(version: DxfVersion) -> CadDocument {
+    let mut document = CadDocument::new();
+    document.version = version;
+    let handle = document.allocate_handle();
+    let owner = document.header.named_objects_dict_handle;
+    let axis =
+        |node_id: i32, class_name: &str, datum_line_index: Option<i32>| AssocConstraintNode {
+            node_id,
+            class_name: class_name.to_string(),
+            data: AssocConstraintNodeData::Parallel {
+                owner_id: 0,
+                is_implied: false,
+                is_active: true,
+                datum_line_index,
+            },
+            ..Default::default()
+        };
+    let action = AssocAction {
+        class_version: if version < DxfVersion::AC1027 { 1 } else { 2 },
+        ..Default::default()
+    };
+    document.objects.insert(
+        handle,
+        ObjectType::Associative(AssociativeObject {
+            handle,
+            owner,
+            dxf_name: "ASSOC2DCONSTRAINTGROUP".to_string(),
+            cpp_class_name: "AcDbAssoc2dConstraintGroup".to_string(),
+            data: AssociativeData::ConstraintGroup(Assoc2dConstraintGroup {
+                action,
+                version: 2,
+                nodes: vec![
+                    AssocConstraintNode::default(),
+                    axis(1, "AcHorizontalConstraint", None),
+                    axis(2, "AcParallelConstraint", Some(9)),
+                    axis(3, "AcVerticalConstraint", Some(7)),
+                    AssocConstraintNode {
+                        node_id: 4,
+                        connections: vec![5, 6],
+                        class_name: "AcFixedConstraint".to_string(),
+                        data: AssocConstraintNodeData::Geometrical {
+                            owner_id: 0,
+                            is_implied: false,
+                            is_active: true,
+                        },
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    );
+    document
+}
+
+#[test]
+fn datum_line_index_follows_the_class_not_the_option() {
+    for version in [DxfVersion::AC1032, DxfVersion::AC1018] {
+        let document = document_with_wrong_datum_indexes(version);
+        let dwg = DwgReader::from_stream(Cursor::new(
+            DwgWriter::write_to_vec(&document).expect("write DWG"),
+        ))
+        .read()
+        .expect("read DWG");
+        let dxf = DxfReader::from_reader(Cursor::new(
+            DxfWriter::new(&document).write_to_vec().expect("write DXF"),
+        ))
+        .expect("create DXF reader")
+        .read()
+        .expect("read DXF");
+        for (what, read) in [("DWG", dwg), ("DXF", dxf)] {
+            let group = read
+                .objects
+                .values()
+                .find_map(|object| match object {
+                    ObjectType::Associative(AssociativeObject {
+                        data: AssociativeData::ConstraintGroup(group),
+                        ..
+                    }) => Some(group),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{version:?} {what}: no constraint group"));
+            let index = |node: usize| match group.nodes[node].data {
+                AssocConstraintNodeData::Parallel {
+                    datum_line_index, ..
+                } => datum_line_index,
+                ref other => panic!("{version:?} {what}: {other:?}"),
+            };
+            assert_eq!(group.nodes.len(), 5, "{version:?} {what}");
+            assert_eq!(index(1), Some(0), "{version:?} {what}");
+            assert_eq!(index(2), None, "{version:?} {what}");
+            assert_eq!(index(3), Some(7), "{version:?} {what}");
+            assert_eq!(group.nodes[4].class_name, "AcFixedConstraint");
+            assert_eq!(group.nodes[4].connections, [5, 6], "{version:?} {what}");
+            // The last id in use, as the reference application writes it.
+            assert_eq!(group.next_node_id, 4, "{version:?} {what}");
+        }
+    }
 }
