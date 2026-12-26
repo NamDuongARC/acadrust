@@ -57,6 +57,8 @@ pub struct DxfReader {
     /// Estimated entity count based on stream size (used for pre-allocation).
     estimated_entities: usize,
     source_path: Option<String>,
+    /// AWE (T740): the file has a STYLE record named Standard.
+    standard_text_style: bool,
 }
 
 impl DxfReader {
@@ -90,6 +92,7 @@ impl DxfReader {
             config: DxfReaderConfiguration::default(),
             estimated_entities,
             source_path: None,
+            standard_text_style: false,
         })
     }
 
@@ -125,6 +128,7 @@ impl DxfReader {
             config: DxfReaderConfiguration::default(),
             estimated_entities,
             source_path,
+            standard_text_style: false,
         })
     }
 
@@ -394,12 +398,23 @@ impl DxfReader {
         remap_proxy_class_numbers(&mut document, &file_classes);
         document.dxf_source_version = Some(document.version);
         document.synchronize_handle_allocator();
+        // AWE (T740): before the seeded styles get handles of their own, so a
+        // reference to a handle both have still means the file's style.
+        if !self.standard_text_style
+            && skipped_source_records == 0
+            && header_text_styles_exist(&document)
+        {
+            crate::document::seeded_text_style::drop_seeded_text_style(&mut document);
+        }
         rehandle_colliding_default_entries(&mut document, &default_entry_handles);
+        // AWE (T739): before names of blocks become handles.
+        crate::document::true_names::restore_true_block_names(&mut document);
         document.resolve_references();
         // Must follow `resolve_references`: handle-less legacy table records
         // (R12 STYLE entries) only receive their handles there, so running this
         // earlier would resolve every reference to a null handle.
         name_multileader_styles(&mut document);
+        document.name_table_styles();
         rewire_stale_text_style_references(&mut document);
         rewire_dangling_layout_block_records(&mut document);
         document.ensure_model_layout();
@@ -436,6 +451,9 @@ impl DxfReader {
             // rather than the native codes; rebuild it (dimension text fills).
             crate::io::dwg::dwg_reader::recover_mtext_bg_roundtrip(&mut document);
         }
+
+        // AWE (T742): the ids a pre-R2010 file keeps in a round-trip record.
+        crate::io::dwg::dwg_writer::restore_vertex_identifiers(&mut document);
 
         // Vertex ids are absent in pre-R2010 sources while constraint edge
         // subentities already reference them; rebuild the ids so the
@@ -490,6 +508,7 @@ impl DxfReader {
         let mut section_reader =
             SectionReader::new(&mut self.reader).with_failsafe(self.config.failsafe);
         let result = section_reader.read_tables(document);
+        self.standard_text_style |= section_reader.standard_text_style();
         *decoded_records = decoded_records.saturating_add(section_reader.decoded_records());
         Self::collect_section_recovery(
             &mut section_reader,
@@ -589,6 +608,22 @@ impl DxfReader {
             diagnostic.source_line = recovery.context.source_line;
             diagnostic.record_handle = recovery.context.record_handle;
             diagnostic.record_type = recovery.context.record_type;
+            push_read_diagnostic(diagnostics, diagnostic);
+        }
+        // AWE (T738): a record kept as raw groups is a warning, not a loss.
+        for preserved in section_reader.take_preserved_records() {
+            document.notifications.notify(
+                crate::notification::NotificationType::Warning,
+                preserved.message.clone(),
+            );
+            let mut diagnostic = ReadDiagnostic::new(
+                "custom-object-preserved",
+                ReadStage::RecordStream,
+                preserved.message,
+            );
+            diagnostic.section = Some(section.to_string());
+            diagnostic.record_handle = preserved.context.record_handle;
+            diagnostic.record_type = preserved.context.record_type;
             push_read_diagnostic(diagnostics, diagnostic);
         }
     }
@@ -712,6 +747,18 @@ impl DxfReader {
         }
         Ok(())
     }
+}
+
+/// AWE (T740): both text styles the header names are styles of the file. The
+/// file has no Standard, so a header that names it, or names nothing, falls
+/// back to the seeded one.
+fn header_text_styles_exist(document: &CadDocument) -> bool {
+    let header = &document.header;
+    [&header.current_text_style_name, &header.dim_text_style_name]
+        .into_iter()
+        .all(|name| {
+            !name.eq_ignore_ascii_case("Standard") && document.text_styles.contains(name)
+        })
 }
 
 /// Snapshot the handles `initialize_defaults()` handed to its well-known
@@ -881,7 +928,9 @@ fn rehandle_colliding_default_entries(
         // dimstyle points at the Standard text style).
         if tag == "text_styles" {
             for ds in document.dim_styles.iter_mut() {
-                if ds.dimtxsty_handle.value() == old {
+                // AWE (T740): a DIMSTYLE of the file with this handle names the
+                // file's text style, not the moved default.
+                if ds.dimtxsty_handle.value() == old && ds.dimtxsty.eq_ignore_ascii_case(&name) {
                     ds.dimtxsty_handle = new;
                 }
             }

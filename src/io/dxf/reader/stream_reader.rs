@@ -209,6 +209,17 @@ pub trait DxfStreamReader {
     fn take_recorded_xdata(&mut self) -> (Option<String>, Vec<DxfCodePair>) {
         (None, Vec::new())
     }
+
+    /// AWE (T738): start (`true`) or stop (`false`) keeping the pairs that are
+    /// read, for [`rewind_record`](Self::rewind_record). Both forget the pairs
+    /// kept so far.
+    fn log_record(&mut self, _on: bool) {}
+
+    /// AWE (T738): queue the pairs read since `log_record(true)` to be read
+    /// again, and stop keeping pairs. `false` when nothing can be replayed.
+    fn rewind_record(&mut self) -> bool {
+        false
+    }
 }
 
 pub(crate) struct XDataRecorder {
@@ -218,6 +229,8 @@ pub(crate) struct XDataRecorder {
     in_xdata: bool,
     handle: Option<String>,
     recorded: Vec<DxfCodePair>,
+    /// AWE (T738): the pairs of the record being read, when they are kept.
+    log: Option<Vec<DxfCodePair>>,
 }
 
 impl XDataRecorder {
@@ -229,6 +242,7 @@ impl XDataRecorder {
             in_xdata: false,
             handle: None,
             recorded: Vec::new(),
+            log: None,
         }
     }
 }
@@ -236,6 +250,9 @@ impl XDataRecorder {
 impl DxfStreamReader for XDataRecorder {
     fn read_pair(&mut self) -> Result<Option<DxfCodePair>> {
         if let Some(pair) = self.pending.pop() {
+            if let Some(log) = &mut self.log {
+                log.push(pair.clone());
+            }
             return Ok(Some(pair));
         }
         let pair = self.inner.read_pair()?;
@@ -253,6 +270,9 @@ impl DxfStreamReader for XDataRecorder {
                 }
             }
         }
+        if let (Some(log), Some(pair)) = (&mut self.log, &pair) {
+            log.push(pair.clone());
+        }
         Ok(pair)
     }
 
@@ -264,11 +284,15 @@ impl DxfStreamReader for XDataRecorder {
     }
 
     fn push_back(&mut self, pair: DxfCodePair) {
+        if let Some(log) = &mut self.log {
+            log.pop();
+        }
         self.pending.push(pair);
     }
 
     fn reset(&mut self) -> Result<()> {
         self.pending.clear();
+        self.log = None;
         self.inner.reset()
     }
 
@@ -289,6 +313,18 @@ impl DxfStreamReader for XDataRecorder {
 
     fn take_recorded_xdata(&mut self) -> (Option<String>, Vec<DxfCodePair>) {
         (self.handle.take(), std::mem::take(&mut self.recorded))
+    }
+
+    fn log_record(&mut self, on: bool) {
+        self.log = on.then(Vec::new);
+    }
+
+    fn rewind_record(&mut self) -> bool {
+        let Some(log) = self.log.take() else {
+            return false;
+        };
+        self.pending.extend(log.into_iter().rev());
+        true
     }
 }
 

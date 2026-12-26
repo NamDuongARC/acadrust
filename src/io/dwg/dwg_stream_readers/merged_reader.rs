@@ -256,6 +256,16 @@ impl DwgMergedReader {
     pub fn remaining_bytes(&self) -> usize {
         (self.main_remaining_bits() / 8) as usize
     }
+    /// AWE (T742): the main data was read without error and up to its end, not
+    /// past it ([`Self::main_remaining_bits`] is 0 there too).
+    pub(crate) fn main_ends_here(&self) -> bool {
+        let end = if self.text_start_bit > 0 {
+            self.text_start_bit
+        } else {
+            self.handle_start_bit
+        };
+        !self.has_error() && end == self.main.position_in_bits()
+    }
     /// Bits remaining in entity main-data stream, excluding text and handles.
     pub fn main_remaining_bits(&self) -> i64 {
         if self.has_error() {

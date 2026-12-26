@@ -120,6 +120,12 @@ impl<'a> SectionReader<'a> {
                 62 => {
                     content.color = Color::from_index(pair.as_i16().unwrap_or(0));
                 }
+                // AWE (T742): the true colour after its nearest index.
+                420 => {
+                    if let Some(rgb) = pair.as_i32_bits() {
+                        content.color = Color::from_true_color_value(rgb);
+                    }
+                }
                 340 => {
                     let handle = parse_dxf_handle(&pair.value_string);
                     content.text_style_handle = (!handle.is_null()).then_some(handle);
@@ -168,6 +174,11 @@ impl<'a> SectionReader<'a> {
                 62 => {
                     border.color = Color::from_index(pair.as_i16().unwrap_or(0));
                 }
+                420 => {
+                    if let Some(rgb) = pair.as_i32_bits() {
+                        border.color = Color::from_true_color_value(rgb);
+                    }
+                }
                 92 => {
                     border.line_weight = LineWeight::from_value(pair.as_i32().unwrap_or(-1) as i16);
                 }
@@ -175,7 +186,8 @@ impl<'a> SectionReader<'a> {
                     let handle = parse_dxf_handle(&pair.value_string);
                     border.line_type_handle = (!handle.is_null()).then_some(handle);
                 }
-                93 => border.invisible = pair.as_bool().unwrap_or(false),
+                // AWE (T742): an integer group; `as_bool` never read it.
+                93 => border.invisible = pair.as_i32().unwrap_or(0) != 0,
                 40 => border.double_spacing = pair.as_double().unwrap_or(0.0),
                 _ => {}
             }
@@ -245,6 +257,12 @@ impl<'a> SectionReader<'a> {
                     style.fill_enabled =
                         !matches!(style.background_color, Color::ByBlock | Color::None);
                 }
+                420 => {
+                    if let Some(rgb) = pair.as_i32_bits() {
+                        style.background_color = Color::from_true_color_value(rgb);
+                        style.fill_enabled = true;
+                    }
+                }
                 93 => {
                     style.layout_flags =
                         ContentLayoutFlags::from_bits_retain(pair.as_i32().unwrap_or(0) as u32);
@@ -265,7 +283,7 @@ impl<'a> SectionReader<'a> {
                     style.applied_border_edges |= CellEdgeFlags::from_bits_retain(current_edge);
                     match current_edge {
                         1 => style.top_border = border,
-                        2 => style.right_border = border,
+                        0x20 => style.right_border = border,
                         4 => style.bottom_border = border,
                         8 => style.left_border = border,
                         _ => style.additional_borders.push((current_edge, border)),

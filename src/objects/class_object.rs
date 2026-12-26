@@ -1069,8 +1069,10 @@ pub struct SunStudy {
 
 /// Native AcDbDataCell types used by DATATABLE columns.
 ///
-/// Native codecs currently support Integer, Double, Text, Point, and ObjectId.
-/// Other types read from DWG are preserved as complete opaque records.
+/// Native codecs currently support Integer, Double, Text, Point, ObjectId and
+/// HardOwnerId (AWE T738: group 360 in DXF, a hard-owner handle in DWG, as the
+/// tables the reference application writes for its round-trip data).
+/// A table with any other type is preserved as a complete opaque record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum DataTableCellType {
@@ -1119,7 +1121,12 @@ impl DataTableCellType {
     pub(crate) fn has_native_codec(self) -> bool {
         matches!(
             self,
-            Self::Integer | Self::Double | Self::Text | Self::Point | Self::ObjectId
+            Self::Integer
+                | Self::Double
+                | Self::Text
+                | Self::Point
+                | Self::ObjectId
+                | Self::HardOwnerId
         )
     }
 }

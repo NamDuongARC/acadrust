@@ -3010,7 +3010,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     self.writer.write_double(140, value.angle)?;
                     self.writer
                         .write_bool(280, value.orientation_on_both_grips)?;
-                    self.write_dynamic_value_set_dxf(&value.value_set, 96, 128, 175, 307)?;
+                    self.write_dynamic_value_set_dxf(&value.value_set, 96, 141, 175, 307)?;
                 } else if let Some(cpp_name) = data.entity_cpp_name() {
                     self.writer.write_subclass(cpp_name)?;
                 }
@@ -3225,6 +3225,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
+    // AWE (T737): the doubles of a constraint parameter's value set start at 141 (`double_code`),
+    // like those of the other parameters; 128 made the reference application discard the drawing.
     fn write_dynamic_value_set_dxf(
         &mut self,
         value: &crate::objects::BlockParameterValueSet,
@@ -3332,7 +3334,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer
             .write_string(306, &value.expression_description)?;
         self.writer.write_double(140, value.value)?;
-        self.write_dynamic_value_set_dxf(&value.value_set, 96, 128, 175, 307)?;
+        self.write_dynamic_value_set_dxf(&value.value_set, 96, 141, 175, 307)?;
         Ok(())
     }
 
@@ -3678,8 +3680,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_handle(340, value.block)?;
             }
             DynamicBlockData::ProxyNode(value) => {
+                // AWE (T737): no "AcDbDynamicBlockProxyNode" marker; the reference application
+                // ends the record after the evaluation expression and discards a drawing that
+                // has it.
                 self.write_dynamic_eval_dxf(value)?;
-                self.writer.write_subclass("AcDbDynamicBlockProxyNode")?;
             }
             DynamicBlockData::GripLocationComponent(value) => {
                 self.write_dynamic_eval_dxf(&value.eval)?;
@@ -3835,15 +3839,17 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.write_dynamic_constraint_dxf(&value.constraint)?;
                 self.writer
                     .write_subclass("AcDbBlockAngularConstraintParameter")?;
-                self.writer.write_point3d(1011, value.center_point)?;
-                self.writer.write_point3d(1012, value.end_point)?;
+                // AWE (T737): labels (305, 306) before the two points, as in the reference
+                // application's DXF; it discards the drawing on the other order.
                 self.writer.write_string(305, &value.expression_name)?;
                 self.writer
                     .write_string(306, &value.expression_description)?;
+                self.writer.write_point3d(1011, value.center_point)?;
+                self.writer.write_point3d(1012, value.end_point)?;
                 self.writer.write_double(140, value.angle)?;
                 self.writer
                     .write_bool(280, value.orientation_on_both_grips)?;
-                self.write_dynamic_value_set_dxf(&value.value_set, 96, 128, 175, 307)?;
+                self.write_dynamic_value_set_dxf(&value.value_set, 96, 141, 175, 307)?;
             }
             DynamicBlockData::DiametricConstraintParameter(value)
             | DynamicBlockData::RadialConstraintParameter(value) => {
@@ -3853,7 +3859,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer
                     .write_string(306, &value.expression_description)?;
                 self.writer.write_double(140, value.distance)?;
-                self.write_dynamic_value_set_dxf(&value.value_set, 96, 128, 175, 307)?;
+                self.write_dynamic_value_set_dxf(&value.value_set, 96, 141, 175, 307)?;
             }
             DynamicBlockData::AlignedConstraintParameter(value)
             | DynamicBlockData::LinearConstraintParameter(value)
@@ -7770,6 +7776,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                             DataTableCellType::ObjectId => {
                                 self.writer.write_handle(331, row.handle)?
                             }
+                            DataTableCellType::HardOwnerId => {
+                                self.writer.write_handle(360, row.handle)?
+                            }
                             _ => unreachable!("DATATABLE validated above"),
                         }
                     }
@@ -8813,7 +8822,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_handle(330, style.owner_handle)?;
         self.writer.write_subclass("AcDbTableStyle")?;
 
-        self.writer.write_string(3, &style.name)?;
+        // AWE (T742): group 3 is the description; the name is the
+        // ACAD_TABLESTYLE dictionary key.
+        self.writer.write_string(3, &style.description)?;
 
         // Flow direction
         self.writer.write_i16(70, style.flow_direction as i16)?;
@@ -8846,11 +8857,16 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
     /// Helper to write table cell style
     fn write_table_cell_style(&mut self, style: &crate::objects::RowCellStyle) -> Result<()> {
-        self.writer.write_string(7, &style.text_style_name)?;
+        // AWE (T740): the handle wins over the name, as in the DWG writer.
+        let text_style = style
+            .text_style_handle
+            .and_then(|handle| self.text_style_names.get(&handle))
+            .unwrap_or(&style.text_style_name);
+        self.writer.write_string(7, text_style)?;
         self.writer.write_double(140, style.text_height)?;
         self.writer.write_i16(170, style.alignment as i16)?;
-        self.write_color_i16(62, style.text_color)?;
-        self.write_color_i16(63, style.fill_color)?;
+        self.write_true_color(62, 420, style.text_color)?;
+        self.write_true_color(63, 421, style.fill_color)?;
         self.writer.write_byte(283, style.fill_enabled as u8)?;
         self.writer.write_i32(90, style.data_type)?;
         self.writer.write_i32(91, style.unit_type)?;
@@ -8870,16 +8886,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 .write_i16(274 + index as i32, border.line_weight.as_i16())?;
             self.writer
                 .write_byte(284 + index as i32, (!border.is_invisible) as u8)?;
-            self.write_color_i16(64 + index as i32, border.color)?;
-            if let Some(rgb) = border.color.to_true_color_value() {
-                self.writer.write_i32(422 + index as i32, rgb)?;
-            }
-        }
-        if let Some(rgb) = style.text_color.to_true_color_value() {
-            self.writer.write_i32(420, rgb)?;
-        }
-        if let Some(rgb) = style.fill_color.to_true_color_value() {
-            self.writer.write_i32(421, rgb)?;
+            self.write_true_color(64 + index as i32, 422 + index as i32, border.color)?;
         }
         Ok(())
     }
@@ -10201,14 +10208,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
-    /// Helper to write color as i16 (index format)
-    fn write_color_i16(&mut self, code: i32, color: Color) -> Result<()> {
-        match color {
-            Color::ByLayer => self.writer.write_i16(code, 256)?,
-            Color::None => self.writer.write_i16(code, 257)?,
-            Color::ByBlock => self.writer.write_i16(code, 0)?,
-            Color::Index(i) => self.writer.write_i16(code, i as i16)?,
-            Color::Rgb { .. } => self.writer.write_i16(code, 7)?, // Default to white/black
+    /// AWE (T742): a colour of a table: its colour index (the nearest one of a
+    /// true colour), then the true colour itself, as AutoCAD 2023 writes both.
+    fn write_true_color(&mut self, code: i32, rgb_code: i32, color: Color) -> Result<()> {
+        self.writer.write_color(code, color)?;
+        if let Some(rgb) = color.to_true_color_value() {
+            self.writer.write_i32(rgb_code, rgb)?;
         }
         Ok(())
     }
@@ -11497,7 +11502,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_double(40, content.rotation)?;
         self.writer.write_double(140, content.scale)?;
         self.writer.write_i32(94, content.alignment)?;
-        self.writer.write_color(62, content.color)?;
+        self.write_true_color(62, 420, content.color)?;
         if let Some(handle) = content.text_style_handle {
             self.writer.write_handle(340, handle)?;
         } else if !content.text_style_name.is_empty() {
@@ -11522,7 +11527,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_double(40, style.rotation)?;
         self.writer.write_double(140, style.scale)?;
         self.writer.write_i32(94, style.alignment)?;
-        self.writer.write_color(62, style.content_color)?;
+        self.write_true_color(62, 420, style.content_color)?;
         if let Some(handle) = style.text_style_handle {
             self.writer.write_handle(340, handle)?;
         } else if !style.text_style_name.is_empty() {
@@ -11542,7 +11547,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer
             .write_i32(90, border.override_flags.bits() as i32)?;
         self.writer.write_i32(91, border.border_type as i32)?;
-        self.writer.write_color(62, border.color)?;
+        self.write_true_color(62, 420, border.color)?;
         self.writer
             .write_i32(92, border.line_weight.value() as i32)?;
         self.writer
@@ -11571,7 +11576,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_i32(91, style.override_flags)?;
         self.writer
             .write_i32(92, style.property_flags.bits() as i32)?;
-        self.writer.write_color(62, style.background_color)?;
+        self.write_true_color(62, 420, style.background_color)?;
         self.writer
             .write_i32(93, style.layout_flags.bits() as i32)?;
         self.write_table_style_content_format_dxf(style)?;
@@ -11609,6 +11614,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 .iter()
                 .map(|(edge, border)| (*edge, border)),
         );
+        // AWE (T742): in the order of the edge numbers, as AutoCAD writes them.
+        borders.sort_by_key(|(edge, _)| *edge);
         self.writer.write_i32(94, borders.len() as i32)?;
         for (edge, border) in borders {
             self.write_table_grid_format_dxf(edge, border)?;
@@ -11887,40 +11894,24 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 .write_double(41, style.vertical_cell_margin.unwrap_or(0.0))?;
         }
 
-        let mut index = 0usize;
-        for bit in [0x0020, 0x0040, 0x0080] {
-            if style_flags & bit != 0 {
-                self.writer.write_color(
-                    64,
-                    style
-                        .row_colors
-                        .get(index)
-                        .cloned()
-                        .unwrap_or(Color::ByBlock),
-                )?;
-                index += 1;
+        // AWE (T742): fill, text colour, "no fill", as AutoCAD 2023 orders them,
+        // with the true colours.
+        for (bits, colors, code) in [
+            ([0x0800, 0x1000, 0x2000], &style.row_fill_colors, 63),
+            ([0x0020, 0x0040, 0x0080], &style.row_colors, 64),
+        ] {
+            let set = bits.iter().filter(|bit| style_flags & **bit != 0).count();
+            for index in 0..set {
+                let color = colors.get(index).cloned().unwrap_or(Color::ByBlock);
+                self.write_true_color(code, code + 358, color)?;
             }
         }
-        index = 0;
+        let mut index = 0usize;
         for bit in [0x0100, 0x0200, 0x0400] {
             if style_flags & bit != 0 {
                 self.writer.write_bool(
                     283,
                     style.row_fill_none.get(index).copied().unwrap_or(false),
-                )?;
-                index += 1;
-            }
-        }
-        index = 0;
-        for bit in [0x0800, 0x1000, 0x2000] {
-            if style_flags & bit != 0 {
-                self.writer.write_color(
-                    63,
-                    style
-                        .row_fill_colors
-                        .get(index)
-                        .cloned()
-                        .unwrap_or(Color::ByBlock),
                 )?;
                 index += 1;
             }
@@ -11969,10 +11960,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         index = 0;
         for bit in 0..18 {
             if flags.1 & (1 << bit) != 0 {
-                self.writer.write_color(
-                    color_codes[bit % 6],
-                    colors.values.get(index).cloned().unwrap_or(Color::ByBlock),
-                )?;
+                let code = color_codes[bit % 6];
+                let color = colors.values.get(index).cloned().unwrap_or(Color::ByBlock);
+                // 64 with 422, 65 with 423, 63 with 421, …
+                self.write_true_color(code, code + 358, color)?;
                 index += 1;
             }
         }
@@ -12018,6 +12009,17 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
     /// Write ACAD_TABLE entity
     fn write_acad_table(&mut self, table: &table::Table, owner: Handle) -> Result<()> {
+        // AWE (T742): a 2010+ table keeps what is set for the whole table in the
+        // styles of its rows. The entity has it in the table (the colours, the
+        // only ones measured) and again in the cells, as AutoCAD 2023 writes it.
+        let mut flat = table.with_row_borders();
+        if let Some((style, colors)) = table.data_row_overrides() {
+            let flat = flat.to_mut();
+            flat.legacy_style_override = style;
+            flat.legacy_border_colors = colors;
+        }
+        let table: &table::Table = &flat;
+
         self.writer.write_entity_type("ACAD_TABLE")?;
         self.write_common_entity_data(&table.common, owner)?;
         self.writer.write_subclass("AcDbBlockReference")?;
@@ -12093,25 +12095,73 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     .and_then(|i| merged_ranges.get(i));
                 let anchor_range = merged_range
                     .filter(|range| range.top_row == row_index && range.left_col == column_index);
-                self.write_table_cell(cell, anchor_range, merged_range.is_some())?;
+                let column = table.columns.get(column_index);
+                let styles = [row.style.as_ref(), column.and_then(|c| c.style.as_ref())];
+                self.write_table_cell(cell, styles, anchor_range, merged_range.is_some())?;
             }
         }
         Ok(())
     }
 
-    /// Write table cell data
+    /// Write table cell data; `row_column` holds the cell styles of its row
+    /// and column.
     fn write_table_cell(
         &mut self,
         cell: &TableCell,
+        row_column: [Option<&table::CellStyle>; 2],
         merged_range: Option<&table::CellRange>,
         merged: bool,
     ) -> Result<()> {
+        // AWE (T742): the entity has the flat override bits of the cell, also
+        // in a 2010+ DXF. A cell of the R2010+ layout was written with its own
+        // bits, which name other properties here, and without the overrides
+        // kept in its content.
+        let flat = cell.legacy_layout(row_column[0], row_column[1]);
+        let overrides = flat
+            .style
+            .as_ref()
+            .filter(|s| s.legacy_override_bits && s.override_flags != 0);
+        let text_style = overrides.map_or_else(String::new, |s| {
+            s.text_style_handle
+                .and_then(|h| self.text_style_names.get(&h))
+                .unwrap_or(&s.text_style_name)
+                .clone()
+        });
+        let override_flags = overrides.map_or(0, |s| {
+            let unnamed = if text_style.is_empty() { 0x10 } else { 0 };
+            s.override_flags & !unnamed
+        });
+        // Group 91 (177 before 2007) names the overrides that follow.
+        let visibility = overrides.map_or(0, |s| s.own_visibility_bits());
+        let mut override_flags = override_flags & !0x3C000;
+        // AWE (T742): AutoCAD shows a hidden border that comes without a colour;
+        // it writes colour 0 (ByBlock) for one without a colour of its own.
+        let mut uncolored = 0;
+        if let Some(style) = overrides {
+            for (color_bit, border) in [
+                (0x40, &style.top_border),
+                (0x80, &style.right_border),
+                (0x100, &style.bottom_border),
+                (0x200, &style.left_border),
+            ] {
+                if visibility & (color_bit << 8) != 0 && border.invisible {
+                    uncolored |= color_bit & !override_flags;
+                }
+            }
+        }
+        override_flags |= uncolored;
+        let flag = if override_flags != 0 {
+            (cell.flag & !0x3FFFF) | 0x40000 | override_flags | visibility
+        } else {
+            cell.flag
+        };
+
         // Cell type
         self.writer.write_i16(171, cell.cell_type as i16)?;
 
         // Legacy cell-edge flags. State is stored separately in the R2007+
         // extended cell flags (group 92).
-        self.writer.write_i16(172, cell.edge_flags as i16)?;
+        self.writer.write_i16(172, flat.flat_edge_flags() as i16)?;
 
         self.writer.write_i16(
             173,
@@ -12129,10 +12179,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_i16(175, merge_width as i16)?;
         self.writer.write_i16(176, merge_height as i16)?;
         if self.dxf_version >= DxfVersion::AC1021 {
-            self.writer.write_i32(91, cell.flag)?;
+            self.writer.write_i32(91, flag)?;
             self.writer.write_i32(92, cell.state.bits() as i32)?;
         } else {
-            self.writer.write_i16(177, cell.flag as i16)?;
+            // The low 16 bits, as AutoCAD 2023 writes it.
+            self.writer.write_i16(177, flag as i16)?;
         }
 
         // Virtual edge flag
@@ -12191,9 +12242,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             }
         }
 
-        // Cell style: only the overridden properties when the cell says which.
-        if let Some(style) = cell.style.as_ref().filter(|s| s.override_flags != 0) {
-            let f = style.override_flags;
+        // Cell style: only the overridden properties. A value without its
+        // override bit follows the table style.
+        if let Some(style) = overrides {
+            let f = override_flags;
             if f & 0x01 != 0 {
                 self.writer.write_i16(170, style.alignment as i16)?;
             }
@@ -12201,13 +12253,13 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_bool(283, !style.fill_enabled)?;
             }
             if f & 0x04 != 0 {
-                self.writer.write_color(63, style.background_color)?;
+                self.write_true_color(63, 421, style.background_color)?;
             }
             if f & 0x08 != 0 {
-                self.writer.write_color(64, style.content_color)?;
+                self.write_true_color(64, 422, style.content_color)?;
             }
-            if f & 0x10 != 0 && !style.text_style_name.is_empty() {
-                self.writer.write_string(7, &style.text_style_name)?;
+            if f & 0x10 != 0 {
+                self.writer.write_string(7, &text_style)?;
             }
             if f & 0x20 != 0 {
                 self.writer.write_double(140, style.text_height)?;
@@ -12218,35 +12270,24 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 (0x100, 0x1000, (66, 276, 286), &style.bottom_border),
                 (0x200, 0x2000, (68, 278, 288), &style.left_border),
             ] {
-                if f & color_bit != 0 {
-                    self.writer.write_color(color_code, border.color)?;
-                }
                 if f & lw_bit != 0 {
                     self.writer
                         .write_i16(weight_code, border.line_weight.value())?;
-                    self.writer.write_bool(visibility_code, !border.invisible)?;
                 }
-            }
-        } else if let Some(ref style) = cell.style {
-            if !style.text_style_name.is_empty() {
-                self.writer.write_string(7, &style.text_style_name)?;
-            }
-            self.writer.write_double(140, style.text_height)?;
-            self.writer.write_i16(170, style.alignment as i16)?;
-            self.writer.write_color(64, style.content_color)?;
-            self.writer.write_color(63, style.background_color)?;
-            self.writer.write_bool(283, !style.fill_enabled)?;
-
-            for (color_code, weight_code, visibility_code, border) in [
-                (69, 279, 289, &style.top_border),
-                (65, 275, 285, &style.right_border),
-                (66, 276, 286, &style.bottom_border),
-                (68, 278, 288, &style.left_border),
-            ] {
-                self.writer.write_color(color_code, border.color)?;
-                self.writer
-                    .write_i16(weight_code, border.line_weight.value())?;
-                self.writer.write_bool(visibility_code, !border.invisible)?;
+                // AWE (T742): 1 is a hidden border, and the group is there only
+                // for an edge that overrides its visibility (AutoCAD 2023).
+                if visibility & (lw_bit << 4) != 0 {
+                    self.writer.write_bool(visibility_code, border.invisible)?;
+                }
+                if f & color_bit != 0 {
+                    let color = if uncolored & color_bit != 0 {
+                        Color::ByBlock
+                    } else {
+                        border.color
+                    };
+                    // 65 with 423, 66 with 424, 68 with 426, 69 with 427.
+                    self.write_true_color(color_code, color_code + 358, color)?;
+                }
             }
         }
 

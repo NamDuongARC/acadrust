@@ -434,7 +434,8 @@ impl VisualStyle {
 pub(crate) fn store_visual_style_roundtrip(document: &mut crate::document::CadDocument) {
     use crate::objects::{ObjectType, XRecordEntry, XRecordValue};
     use crate::types::DxfVersion;
-    if !(DxfVersion::AC1018..DxfVersion::AC1024).contains(&document.version) {
+    // AWE (T738): a 2000 file keeps the same record.
+    if !(DxfVersion::AC1015..DxfVersion::AC1024).contains(&document.version) {
         return;
     }
     let mut styles: Vec<_> = document

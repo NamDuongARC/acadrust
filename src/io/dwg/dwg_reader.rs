@@ -1428,7 +1428,9 @@ impl<R: Read + Seek> DwgReader<R> {
         if let Ok(template_buf) = self.get_section_buffer("AcDb:Template", &info) {
             match parse_template(&template_buf, dxf_version) {
                 Ok(measurement) => document.header.measurement = measurement,
-                Err(error) if failsafe => report_read_error(
+                // AWE (T738): the section holds only MEASUREMENT; a damaged one
+                // no longer refuses the drawing in a strict read.
+                Err(error) => report_read_error(
                     &mut self.notifications,
                     &mut diagnostics,
                     "template-decode-failed",
@@ -1436,7 +1438,6 @@ impl<R: Read + Seek> DwgReader<R> {
                     Some("AcDb:Template"),
                     error.to_string(),
                 ),
-                Err(error) => return Err(error),
             }
         }
         self.report_progress(40);
@@ -1760,6 +1761,11 @@ impl<R: Read + Seek> DwgReader<R> {
         document
             .notifications
             .extend(std::mem::take(&mut self.notifications));
+
+        // AWE (T742): the ids a pre-R2010 file keeps in a round-trip record.
+        crate::io::dwg::dwg_writer::restore_vertex_identifiers(&mut document);
+        // AWE (T738): the shaded-plot settings a 2000 file keeps in one.
+        crate::io::dwg::dwg_writer::restore_layout_shade_plot(&mut document);
 
         // Pre-R2010 formats cannot store polyline vertex ids, but constraint
         // edge subentities already reference them; rebuild the ids so the

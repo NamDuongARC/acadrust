@@ -95,6 +95,8 @@ pub use block_graph::BlockGraph;
 mod dynamic_properties;
 mod explode;
 mod mirror;
+pub(crate) mod seeded_text_style; // AWE (T740)
+pub(crate) mod true_names; // AWE (T739)
 pub use dynamic_properties::DynamicBlockProperty;
 
 #[cfg(feature = "serde")]
@@ -5374,6 +5376,55 @@ impl CadDocument {
         renamed
     }
 
+    /// AWE (T742): name each TABLESTYLE after its ACAD_TABLESTYLE entry.
+    ///
+    /// The record itself (group 3) stores only a description, which is often
+    /// `Standard` because a new style starts as a copy of that one. A style
+    /// that no dictionary lists takes the description as its name.
+    pub(crate) fn name_table_styles(&mut self) {
+        let entries_of = |handle: &Handle| match self.objects.get(handle) {
+            Some(ObjectType::Dictionary(dictionary)) => Some(&dictionary.entries),
+            _ => None,
+        };
+        let main = entries_of(&self.header.named_objects_dict_handle)
+            .and_then(|root| {
+                root.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("ACAD_TABLESTYLE"))
+            })
+            .and_then(|(_, handle)| entries_of(handle));
+        // The main dictionary comes last, so its keys win.
+        let mut names: Vec<(Handle, String)> = Vec::new();
+        for entries in self
+            .objects
+            .values()
+            .filter_map(|object| match object {
+                ObjectType::Dictionary(dictionary) => Some(&dictionary.entries),
+                _ => None,
+            })
+            .chain(main)
+        {
+            for (key, target) in entries {
+                if !key.trim().is_empty()
+                    && matches!(self.objects.get(target), Some(ObjectType::TableStyle(_)))
+                {
+                    names.push((*target, key.clone()));
+                }
+            }
+        }
+        for (handle, name) in names {
+            if let Some(ObjectType::TableStyle(style)) = self.objects.get_mut(&handle) {
+                style.name = name;
+            }
+        }
+        for object in self.objects.values_mut() {
+            if let ObjectType::TableStyle(style) = object {
+                if style.name.trim().is_empty() {
+                    style.name = style.description.clone();
+                }
+            }
+        }
+    }
+
     /// Rebuild missing polyline vertex ids from geometric constraint edges.
     ///
     /// Drawing formats before R2010 cannot store LWPOLYLINE vertex ids, but
@@ -5455,6 +5506,14 @@ impl CadDocument {
             }
             if chain.len() != vertex_count {
                 continue;
+            }
+            // AWE (T742): on a closed polyline the first edge of the chain need
+            // not start at the first vertex (edges 7-5 and 5-6 of a triangle
+            // numbered 5, 6, 7). Ids are given out in vertex order, so the
+            // smallest one is the first vertex.
+            if polyline.is_closed {
+                let first = (0..chain.len()).min_by_key(|&i| chain[i]).unwrap_or(0);
+                chain.rotate_left(first);
             }
             for (vertex, id) in polyline.vertices.iter_mut().zip(chain) {
                 vertex.vertex_id = id;

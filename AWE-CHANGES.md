@@ -853,3 +853,231 @@ own DXF of it, and on the 9 definition groups of `cons-ac1018.dwg` (T735).
 | `src/objects/associative.rs` (`effective_next_node_id`) | Raised to the largest node id instead of one past it. | Every measured group holds exactly the largest id (RECT: 34 with nodes 1-34, 27 deleted). A save to another version wrote 35. |
 | `src/io/dwg/dwg_document_builder.rs` (true names of anonymous definitions) | Also reads `AcDbDynamicBlockTrueName2`. | A DWG 2004 definition with constraint parameters is stored as `*U1` with its name under that application, so the block opened without its name (`cons-ac1018.dwg`). |
 | `tests/associative_constraint_group.rs` | `datum_line_index_follows_the_class_not_the_option`. | |
+
+## T738 (copying a block with a 2D constraint network)
+
+Comments carry `AWE (T738)`. Measured on the 36 `*U` blocks of
+`tests/fixtures/acad/dynblocks/cons-ac1032.dwg` and the reference
+application's own DXF of it (T735): each holds its own copy of the network of
+its definition, and the dependencies of all copies on one parameter form one
+list, in file order.
+
+| File | Change | Why |
+|---|---|---|
+| `src/document/block_graph.rs` (`export_block_graph`, `import_block_graph`) | The graph also carries the objects of a constraint network (`Network`, `ConstraintGroup`, `Variable` and the three dependency kinds). Any other associative object, a missing piece, or a dependency on something that is not an entity of the block still gives `None`. | A block with constraints was pasted into another drawing without them. |
+| `src/document/block_graph.rs` (`BlockGraph::required_members`) | The source entities the constraints need a copy of. | The caller must refuse the import when one has no copy, or a source handle would stay in the target. |
+| `src/document/block_graph.rs` (`settle_dependencies`, `append_dependencies`) | Reactors and the dependency lists (`read_dependency` previous, `node` next) are rebuilt for the copy. | The source's reactors and list ends name source objects. |
+| `src/document/block_graph.rs` (`copy_constraint_network`, `remove_constraint_network`) | New: the same copy within one drawing, and its reverse. | A `*U` block needs its own network. Without one the reference application changes the value and leaves the geometry (T743). |
+| `tests/constraint_network_copy_t738.rs` | `a_copy_is_linked_in_and_removed_without_trace`, `a_graph_with_constraints_names_the_entities_it_needs`, `a_block_without_constraints_needs_nothing`. | |
+
+## T737 (DXF of constraint parameters)
+
+Comments carry `AWE (T737)`. Measured by T729 on the reference application's
+own DXF of `cons-ac1032.dwg` and `cons-ac1018.dwg`: it discarded every DXF this
+crate wrote of a block with constraint parameters ("Invalid or incomplete DXF
+input"), and opened all 4 with an audit of 0 once these three points were
+corrected by hand.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dxf/writer/section_writer.rs` (`BLOCK*CONSTRAINTPARAMETER`) | Minimum, maximum, increment and list of the value set are 141, 142, 143, 144, not 128-131. `BLOCKANGULARCONSTRAINTPARAMETERENTITY` follows by analogy, not measured. | Same groups as the other parameters. |
+| `src/io/dxf/writer/section_writer.rs` (`BLOCKANGULARCONSTRAINTPARAMETER`) | 305 and 306 come before the points 1011 and 1012. | Order of the reference application. |
+| `src/io/dxf/writer/section_writer.rs` (`ACDB_DYNAMICBLOCKPROXYNODE`) | No `100 AcDbDynamicBlockProxyNode`. | The record ends after the evaluation expression. |
+| `src/io/dxf/reader/section_reader.rs` (`dynamic_dxf_constraint_value_set`) | Reads 141-144, or 128-131 when there is no 141. The older order and the extra marker still read. | DXF files written before this fix must open with their values. |
+
+Tests: `crates/awe-dwg/tests/it/dxf_constraint_param_t737.rs`.
+
+## T739 (public names of dynamic definitions in a 2004 DXF)
+
+Comments carry `AWE (T739)`. Measured on `cons-ac1018.dxf`, the reference
+application's own DXF: its 9 definitions with constraint parameters are named
+`*U1` to `*U9` in BLOCK_RECORD, BLOCK and INSERT, and carry the public name in
+XDATA of the block record (`AcDbDynamicBlockTrueName2`), as in the DWG.
+
+| File | Change | Why |
+|---|---|---|
+| `src/document/true_names.rs` (new) | Which applications hold the name, which blocks may lack it and which value it is. | One set of rules for both readers. |
+| `src/io/dxf/reader.rs` | Before references by name are resolved, `restore_true_block_names` renames those blocks and re-points INSERT, DIMENSION, ACAD_TABLE, the BLOCK marker, the arrow names of DIMSTYLE and the header. A name that is already taken stays with its owner. | The DWG reader already did this; from DXF the blocks opened as `*U1`. |
+| `src/io/dwg/dwg_document_builder.rs` | Uses the shared rules. | No change of behaviour. |
+
+The DXF writer is unchanged: it writes such a definition under its public name,
+as it does for a drawing read from DWG.
+
+Tests: `document::true_names::tests`,
+`crates/awe-dwg/tests/it/dxf_true_names_t739.rs`.
+
+## T740 (text style of the rows of a TABLESTYLE)
+
+Comments carry `AWE (T740)`. A DWG names the text style of a row by handle, a
+DXF by name, and nothing turned one into the other. A drawing opened from DWG
+and saved as DXF got `Standard` in all rows; one opened from DXF and saved as
+DWG 2007 or older got a null handle. DWG to DWG kept the style.
+
+| File | Change | Why |
+|---|---|---|
+| `src/objects/table_style.rs` (`resolve_row_text_styles`) | New, run by both readers from `restore_table_style_roundtrip`: the name follows the handle, and the handle is looked up when the file has the name only. | Either format can be written afterwards. |
+| `src/io/dxf/writer/section_writer.rs` (`write_table_cell_style`) | Group 7 is the name of the text style the handle points at, and the stored name when there is no such style. | Same priority as the DWG writer; a stale name cannot get into the file. |
+| `src/io/dwg/dwg_stream_writers/object_writer/objects.rs` (`write_legacy_table_row_style`) | The handle comes from `resolve_table_row_text_style`, like the R2010+ record. | A style built in memory with the name only was written with a null handle. |
+
+Tests: `crates/awe-dwg/tests/it/table_style_text_t740.rs`.
+
+## T740 (Standard text style of a new document)
+
+Comments carry `AWE (T740)`. Both readers fill a new document, which has a
+Standard text style. A drawing whose Standard was renamed got a second one on
+open, and the next save wrote it. T743 measured that the reference application
+renames Standard like any other text style. T326 is the same for DIMSTYLE in
+DWG.
+
+| File | Change | Why |
+|---|---|---|
+| `src/document/seeded_text_style.rs` (new, `drop_seeded_text_style`) | Removes the seeded style when the source has a usable text style and nothing falls back to Standard: no reference by that name, and no null or dangling handle, in text, attributes, shapes, multileaders, tables, their styles, dimension styles or complex linetypes. | One set of rules for both readers. Text whose style is missing draws and saves as before. |
+| `src/io/dwg/dwg_document_builder.rs` (`drop_unsourced_standard_text_style`) | Calls it when no source STYLE is named Standard, all of them decoded, and TEXTSTYLE and DIMTXSTY are source styles. A seeded style that stays gets a new handle when a source style has its handle. | A renamed Standard keeps its handle, so both styles had the same one. |
+| `src/io/dxf/reader.rs`, `src/io/dxf/reader/section_reader.rs` | The same, by the names in the header, before seeded entries are re-handled. When both styles have one handle and the seeded one stays, `rehandle_colliding_default_entries` re-points only the DIMSTYLEs that name it. | DIMSTYLE 340 of the file's style pointed at the seeded one afterwards. |
+| `src/io/dxf/reader/section_reader.rs` (`read_dimstyle_table`) | When the seeded Standard and a style of the file have the handle in group 340, the name is that of the file's style. | The seeded one comes first in the table, so DIMTXSTY read as Standard and kept it. |
+
+A DXF without a DIMSTYLE named Standard still gets the seeded DIMSTYLE, which
+needs the Standard text style, so both stay.
+
+Tests: `document::seeded_text_style::tests`,
+`crates/awe-dwg/tests/it/standard_text_style_t740.rs`.
+
+## T742 (TABLESTYLE names)
+
+Group 3 of a TABLESTYLE is its description; the name is the key in the
+ACAD_TABLESTYLE dictionary, as T591 and T601 found for MLEADERSTYLE. Measured by
+T743: a style `KDUNG` made from `Standard` keeps the description `Standard`.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/dwg_stream_readers/object_reader/objects.rs`, `src/io/dxf/reader/section_reader.rs` | The text of the record goes to `description`. In DXF only the first group 3 counts. | It was taken as the name. |
+| `src/document.rs` (`name_table_styles`), called by both readers | New: `name` is the dictionary key; without an entry, the description. | The record has no name. |
+| `src/io/dwg/dwg_stream_writers/object_writer/objects.rs`, `src/io/dxf/writer/section_writer.rs` | Write `description`. | Writing the name lost the description. |
+| `src/objects/table_style.rs` (`standard`) | Description `Standard`. | As in files of the reference application; the record of a new drawing does not change. |
+
+Tests: `crates/awe-dwg/tests/it/table_style_names_t742.rs`,
+`crates/awe-session/tests/it/table_import_t742.rs`.
+
+## T742 (LWPOLYLINE vertex ids on saves before R2010)
+
+Comments carry `AWE (T742)`. Extends T632, which only brought the ids of a 2004
+file up to R2010+. Measured by T743: a 2018 drawing with a constrained polyline
+in a dynamic block, saved by AWE as 2004, lost every attribute of the INSERT
+when the reference application changed a value. The layout of the record comes
+from `cons5-ac1018.dwg`, written by that application: 102 `VERTEXIDENTIFIER`,
+310 = int32 values, vertex count plus one, then one id per vertex.
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dwg/dwg_writer.rs` (`store_vertex_identifiers`) | New: a save as R2000 to R2007 writes the record from the vertex ids. An up-to-date record is left as read, other groups of the record stay. | These versions have no field for the ids on the vertex. |
+| `src/io/dwg/dwg_writer.rs` (`restore_vertex_identifiers`), `src/io/dwg/dwg_reader.rs`, `src/io/dxf/reader.rs` | The ids go back on the vertices when a file is read, before `restore_constraint_vertex_ids`. | The list can follow an edit that changes the number of vertices. |
+| `src/io/dwg/dwg_writer.rs` (`lift_vertex_identifiers`) | R2010+: ids already on the vertices win over the record; the group is dropped. Records are found from the XRECORD side. | The record may describe the polyline before an edit. No search of all objects for each polyline. |
+| `src/document.rs` (`restore_constraint_vertex_ids`) | On a closed polyline the chain is turned so that the smallest id is on the first vertex. Only for files without the record. | Edges 7-5 and 5-6 of a triangle numbered 5, 6, 7 gave 7, 5, 6. |
+| `src/io/dxf/writer/mod.rs` | The same step before a DXF is written. | DXF 2004 had neither the ids nor the record; DXF 2018 kept a leftover record. |
+
+Measured in the reference application (T743): R2007 has the record like R2004,
+R2010 has group 91 on the vertex, the list is split every 127 bytes, a vertex
+added later has id 0, and the polylines of `*U` blocks have the record too.
+
+Tests: `vertex_identifier_*`, `pre_r2010_saves_record_the_vertex_ids`,
+`the_recorded_ids_follow_the_vertices_and_keep_other_groups` and
+`a_long_vertex_id_list_is_split_and_read_back` in `dwg_writer.rs`;
+`crates/awe-dwg/tests/it/vertex_ids_down_t742.rs`.
+
+## T742 (cell overrides of an ACAD_TABLE in DXF)
+
+Comments carry `AWE (T742)`. Measured by T743 in `tbl-2018.dxf`, written by the
+reference application: the cells of the entity use the flat override bits, also
+in a 2018 DXF. Group 91 is `0x40000` plus the bits (text height and colour
+262184, alignment 262145, text style 262160).
+
+| File | Change | Why |
+|---|---|---|
+| `src/io/dxf/writer/section_writer.rs` (`write_table_cell`) | Writes the cell through `TableCell::legacy_layout`, as the DWG writer does below R2010, with the row and column styles. | Bits of the R2010+ layout were taken for flat ones: an alignment override (0x10) was written as a text style. Overrides kept in the content (height, colour, text style) were lost. |
+| same | Group 7 from the handle of the text style. | A table read from DWG has no name there. |
+| same | Group 91/177 names the overrides that are written. | It was 0, or the value from before an edit. |
+| same | A cell style without override bits writes nothing. | Every default value (text height 0.18) became an override of the cell. |
+| `entities/table.rs` (`CellStyle::has_flat_word`) | A style built in memory with the flat bits, without `legacy_override_bits` and without any trace of the R2010+ layout, is written with those bits. | The change above took its word for R2010+ bits and dropped fill and borders. |
+| `src/io/dxf/reader/section_reader.rs`, `section_reader/table_content.rs` | Groups 280, 281, 283 of the entity and 93 of a TABLECONTENT border are read as integers. | `as_bool` reads only groups 290 to 299: a suppressed title or header row came back, a hidden border was shown. |
+
+Tests: `crates/awe-dwg/tests/it/table_dxf_overrides_t742.rs`,
+`crates/awe-session/tests/it/table_copies_t742.rs`,
+`tests/table_cell_conversion.rs`.
+
+## T742 (borders of table cells below R2010)
+
+Comments carry `AWE (T742)`. AutoCAD 2023 rejected a 2000, 2004 or 2007 drawing
+with a cell that overrides the colour, weight or visibility of a border
+(`ErrorStatus=53`, measured by T743); a 2010 save opened. Compared field by field
+with a 2004 drawing AutoCAD saved from a 2018 table (cells (4,0) and (4,1), all
+borders red and 0.50).
+
+| File | Change | Why |
+|---|---|---|
+| `dwg_stream_writers/object_writer/entities.rs` (`write_table_cell_data`) | Sets a bit for the visibility of an edge (0x4000 top, 0x8000 right, 0x10000 bottom, 0x20000 left) and writes 0 for a visible edge. | The value was written without its bit, so the rest of the record was shifted. |
+| same | Writes the edge flags (1 top, 2 right, 4 bottom, 8 left) from the overrides. | They were 0. |
+| same | A cell without overrides has no style block. | The cells next to an edited one got a block with an empty word. |
+| same (`write_table`), `entities/table.rs` (`share_right_borders`) | The right border goes to the left edge of the next cell. | AutoCAD keeps it there. |
+| `dwg_stream_readers/object_reader/entities.rs` | Reads the visibility by its own bit. The form of earlier AWE builds (no such bit, no edge flags) is still read. | |
+| `entities/table.rs` (`CellEdgeFlags`), both TABLECONTENT readers | The right edge is 32, inside horizontal is 2, as in the cell styles of a TABLESTYLE. | The right border of an AutoCAD cell was not found, and AWE wrote it as an inside one. |
+| `dxf/writer/section_writer.rs` | Groups 91 and 172 get the same bits; borders in edge order. | |
+
+| `io/dwg/flat_table_check.rs` (new), `dwg_writer.rs`, `error.rs` | Every table written in the flat layout (R2000 to R2007) is read back: the record must end where its data ends and give the same overrides. Otherwise the save fails with `DxfError::TableNotReadBack`. | One value without its bit makes AutoCAD reject the whole drawing. |
+| `dwg_stream_readers/object_reader/entities.rs` (`read_table`), `dwg_document_builder.rs` | A flat record with the borders of an earlier AWE build loses its source bytes when it is read, so a save encodes it anew. Such a record is known by an edge with a colour, weight or visibility that the edge flags do not name (AutoCAD names each one) or, when the cell was copied from a flat cell of AutoCAD, by ending only when read the old way. | An unedited save to the same version kept the rejected record (measured by T743 on files of beta.29). |
+
+| `dxf/writer/section_writer.rs`, `dxf/reader/section_reader.rs`, `entities/table.rs` | Groups 285, 286, 288, 289 of a cell: 1 is a hidden border, written only for an edge that overrides its visibility. A cell without edge flags (172) is from an earlier AWE build, where 1 was a visible border. | Measured by T743 on a DXF of AutoCAD 2023. |
+
+| `dxf/writer/section_writer.rs` (`write_table_cell`), `dxf/reader/section_reader.rs` | A hidden border without a colour of its own is written with its colour bit and colour 0; the reader does not take that 0 for an override. | AutoCAD 2023 showed a border hidden with 1 in 285 to 289 but without a colour (measured by T743). Its own DXF always has weight -2, 1 and colour 0. |
+| `dxf/writer/section_writer.rs` (`write_true_color`), `dxf/reader/section_reader.rs`, `section_reader/table_content.rs` | The true colours of a cell: in the entity 421 (fill), 422 (text), 423, 424, 426, 427 (right, bottom, left, top) after 63 to 69, in a TABLECONTENT 420 after 62. The overrides of the table itself have them too. | They were written and read as the nearest colour index. |
+| `dxf/writer/section_writer.rs` (`write_table_cell_style`) | A true colour of a TABLESTYLE has its nearest index (it was 7), and 420, 421 come right after 62, 63. | As the other colours. |
+
+| `entities/table.rs` (`with_row_borders`), `dxf/writer/section_writer.rs`, `dwg_stream_writers/object_writer/entities.rs`, `io/dwg/flat_table_check.rs` | The borders of the row styles of a 2010+ table go to its cells in a DXF and in a DWG before R2010. A border of the cell, or of the neighbour on that edge, wins. | A border set for the whole table was lost (measured by T743); the text colour and the fill were kept. |
+| `entities/table.rs` (`data_row_overrides`), `dxf/writer/section_writer.rs` | The text, fill and border colours all data rows share are also written for the table (93, 94), with true colours, in the order of AutoCAD 2023: 63, 64, 283, then the borders 64, 65, 66, 63, 68, 69. Title and header rows are only in the cells (not measured). | As AutoCAD writes them (measured by T743). |
+
+| `dxf/reader/section_reader.rs`, `entities/table.rs` (`join_flat_edges`) | The left edge of a cell is also read as the right border of the cell before it, the top edge as the bottom border of the cell above. Not along a merge over several cells (not measured). | AutoCAD 2023 writes the right and bottom borders of a cell only there; a 2018 DWG saved from such a DXF lost them (measured by T743). |
+
+| `dwg_stream_readers/object_reader/objects.rs` (`read_table_style`) | A TABLESTYLE of 2010 or later whose record has no margins keeps the default 0.06. | They were read as 0; AutoCAD 2023 writes 0.06 for the same style in a DXF and uses it for the row heights (measured by T743). |
+
+A flat DWG cell still gets the visibility of every edge with a line weight;
+AutoCAD opens it and shows the same borders.
+
+Tests: `tests/table_cell_conversion.rs`, unit tests in
+`dwg_stream_writers/object_writer/entities.rs`.
+
+## T738 (styles and round-trip records on R2000 saves)
+
+Comments carry `AWE (T738)`. Compared bit by bit with two drawings AutoCAD 2023
+saved as 2000 (`tests/fixtures/acad/t572/sun-material-ac1015.dwg` and one measured
+by T743): TABLESTYLE, MLEADERSTYLE, MATERIAL and VISUALSTYLE are ordinary objects
+of their class, in the layout this writer already used for 2004.
+
+| File | Change | Why |
+|---|---|---|
+| `dwg_writer.rs` (`prepare_legacy_document`) | `ACAD_TABLESTYLE` and `ACAD_MLEADERSTYLE` are dropped below R2000 only. | Tables moved to another style; a MULTILEADER pointed at no object, which AUDIT cannot repair. |
+| `object_writer/objects.rs` (`is_writable_object`) | Materials and visual styles are writable from R2000. | Their dictionaries were written empty. |
+| `dwg_writer.rs` (`store_pre_r2007_roundtrip`), `object_writer/common.rs`, `objects/stub_objects.rs` | The viewport, SUN, material and visual style records of a 2004 save are written on a 2000 save. | The reference application writes the same ones. |
+| `dwg_writer.rs` (`prepare_layout_shade_plot`, `restore_layout_shade_plot`), `dwg_reader.rs` | The shaded-plot settings of a layout go to and come from its `ACAD_XREC_ROUNDTRIP` record in a 2000 file. | The R2000 LAYOUT record has no field for them. |
+
+Tests: `tests/dwg_legacy_styles.rs`,
+`crates/awe-dwg/tests/it/down_2000_styles_t738.rs`, `sun_material_2004_t572.rs`.
+
+## T738 (DATATABLE column type 6; objects kept raw in DXF)
+
+Comments carry `AWE (T738)`. A 2004 DXF that AutoCAD 2023 wrote for a drawing
+with a table was refused as a whole (`DATATABLE cell type 6`). The layout comes
+from such DXF files and a 2000 DWG of the same drawing, measured by T743.
+
+| File | Change | Why |
+|---|---|---|
+| `objects/class_object.rs`, both DATATABLE readers and writers | Column type 6 (hard owner): group 360 in DXF, a hard-owner handle in DWG. Types 7 to 11 have no sample and stay raw. | |
+| `dxf/reader/section_reader.rs` (`read_objects`, `preserve_raw_object`), `dxf/reader/stream_reader.rs` (`log_record`, `rewind_record`) | An object whose reader returns `NotImplemented` or `InvalidFormat` is read again as `ObjectType::Unknown` with its raw groups, in strict and failsafe reads. | One object refused the drawing: an unknown DATATABLE column type, an unknown constraint node class, the extension data of a polar stretch action. |
+| `dxf/reader.rs` | Such an object gives a warning and a `custom-object-preserved` diagnostic, as in DWG. | |
+| `dxf/reader/section_reader.rs` (DATATABLE) | A table whose cells do not match its counts is kept raw. | Missing cells were made up, extra ones dropped. |
+| same (`read_unknown_object_full`) | The handle and the owner are taken before the first group 100 and outside the 102 groups. | A reactor was taken for the owner and left its group on save. |
+| `dwg/dwg_reader.rs` | A damaged AcDb:Template section is reported; a strict read goes on. | It holds only MEASUREMENT. |
+
+`DwgWriter` still refuses a document with objects known only by DXF groups;
+`awe-dwg` asks and leaves them out.
+
+Tests: `tests/datatable_roundtrip.rs`, `tests/dynamic_action_codecs.rs`,
+`crates/awe-dwg/tests/it/datatable_raw_t738.rs`.

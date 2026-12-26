@@ -966,3 +966,7 @@ path = "tests/dxf_header_vars_t708.rs"
 [[test]]
 name = "xrecord_null_references_t714"
 path = "tests/xrecord_null_references_t714.rs"
+
+[[test]]
+name = "constraint_network_copy_t738"
+path = "tests/constraint_network_copy_t738.rs"

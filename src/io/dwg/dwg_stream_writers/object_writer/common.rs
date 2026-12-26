@@ -907,7 +907,8 @@ impl<'a> DwgObjectWriter<'a> {
             // AWE (T552/E1-VS): the pre-R2010 layout carries the marker.
             self.ensure_saved_by_object_version(&mut eed);
         }
-        // AWE (T572): a SUN filed in a 2004 drawing carries the marker too,
+        // AWE (T572; T738: 2000 as well): a SUN filed in a 2004 drawing
+        // carries the marker too,
         // as the reference CAD application writes it there (the record body is
         // the same as in R2007+). Without it that application refused the
         // whole file (`ErrorStatus 53`; RECOVER: SUN `eWrongObjectType`). A
@@ -919,7 +920,8 @@ impl<'a> DwgObjectWriter<'a> {
             .get_by_name("SUN")
             .is_some_and(|class| class.class_number == type_code);
         if sun
-            && self.dxf_version == crate::types::DxfVersion::AC1018
+            && (crate::types::DxfVersion::AC1015..crate::types::DxfVersion::AC1021)
+                .contains(&self.dxf_version)
             && !self.has_saved_by_object_version(&eed)
         {
             self.ensure_saved_by_object_version(&mut eed);

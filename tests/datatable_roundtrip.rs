@@ -129,6 +129,54 @@ fn edited_native_datatable_survives_dwg_and_both_dxf_encodings() {
     }
 }
 
+/// AWE (T738): column type 6, as in the round-trip DATATABLE of a drawing with
+/// tables that AutoCAD saved as 2004.
+#[test]
+fn hard_owner_cells_survive_dwg_and_both_dxf_encodings() {
+    let mut document = native_document(true);
+    let target = document.layers.handle();
+    for object in document.objects.values_mut() {
+        if let ObjectType::ClassObject(ClassObject {
+            data: ClassObjectData::DataTable(table),
+            ..
+        }) = object
+        {
+            table.columns[1].value_type = DataTableCellType::HardOwnerId as i32;
+        }
+    }
+    let expected = table(&document).clone();
+    assert_eq!(expected.columns[1].rows[0].handle, target);
+
+    let bytes = DwgWriter::write_to_vec(&document).unwrap();
+    let mut record = table_record(&bytes, table_handle(&document));
+    read_table_prefix(&mut record);
+    assert_eq!(record.read_bit_long(), DataTableCellType::Point as i32);
+    record.read_variable_text();
+    record.read_3bit_double();
+    assert_eq!(
+        record.read_bit_long(),
+        DataTableCellType::HardOwnerId as i32
+    );
+    record.read_variable_text();
+    assert_eq!(
+        record.read_typed_handle(),
+        (
+            target.value(),
+            acadrust::io::dwg::DwgReferenceType::HardOwnership
+        )
+    );
+    let dwg = DwgReader::from_stream(Cursor::new(bytes)).read().unwrap();
+    assert_eq!(table(&dwg), &expected);
+
+    for writer in [DxfWriter::new(&document), DxfWriter::new_binary(&document)] {
+        let dxf = DxfReader::from_reader(Cursor::new(writer.write_to_vec().unwrap()))
+            .unwrap()
+            .read()
+            .unwrap();
+        assert_eq!(table(&dxf), &expected);
+    }
+}
+
 #[test]
 fn dwg_writer_uses_native_point_and_soft_pointer_encodings() {
     let document = native_document(true);
@@ -199,7 +247,7 @@ fn object_id_cells_follow_handle_collision_repairs() {
 
 #[test]
 fn writers_reject_unsupported_cells_and_inconsistent_row_counts() {
-    for (value_type, row_count) in [(6, 1), (99, 1), (1, 2), (1, -1)] {
+    for (value_type, row_count) in [(7, 1), (99, 1), (1, 2), (1, -1)] {
         let mut document = CadDocument::new();
         let mut object = ClassObject::new(ClassObjectData::DataTable(DataTable {
             row_count,
@@ -221,7 +269,7 @@ fn writers_reject_unsupported_cells_and_inconsistent_row_counts() {
 
 #[test]
 fn unsupported_dwg_cell_types_preserve_the_complete_record() {
-    for cell_type in [6, 99] {
+    for cell_type in [7, 99] {
         let mut document = native_document(true);
         let handle = table_handle(&document);
         let mut record = table_record(include_bytes!("datatable/point_object_id.dwg"), handle);

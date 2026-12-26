@@ -1454,8 +1454,9 @@ impl<'a> DwgObjectWriter<'a> {
         };
         self.write_common_non_entity_data(type_code, value.handle, value.owner_handle, &[], &None);
 
+        // AWE (T742): the record holds the description, not the name.
         if !self.version.r2010_plus() {
-            self.writer.write_variable_text(&value.name);
+            self.writer.write_variable_text(&value.description);
             self.writer.write_bit_short(value.flow_direction as i16);
             self.writer
                 .write_bit_short(value.effective_flags().bits() & !STALE_TABLE_STYLE_FLAG);
@@ -1468,7 +1469,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.write_legacy_table_row_style(&value.header_row_style);
         } else {
             self.writer.write_byte(value.modern_unknown_byte);
-            self.writer.write_variable_text(&value.name);
+            self.writer.write_variable_text(&value.description);
             // The R2010+ flags field carries the table style flags.
             // AWE (T20/F5): bit 8 comes from the value read from the file
             // (`modern_unknown_long1`; 8 is also the `TableStyle::new` default),
@@ -1508,13 +1509,10 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_legacy_table_row_style(&mut self, value: &RowCellStyle) {
-        self.writer.write_handle(
-            DwgReferenceType::HardPointer,
-            value
-                .text_style_handle
-                .map(|handle| handle.value())
-                .unwrap_or(0),
-        );
+        // AWE (T740): a style built in memory may have the name only.
+        let text_style = self.resolve_table_row_text_style(value);
+        self.writer
+            .write_handle(DwgReferenceType::HardPointer, text_style.value());
         self.writer.write_bit_double(value.text_height);
         self.writer.write_bit_short(value.alignment as i16);
         self.writer.write_cm_true_color(&value.text_color);
@@ -1803,8 +1801,10 @@ impl<'a> DwgObjectWriter<'a> {
                 // under new handles on open, and a viewport whose round-trip
                 // record names its style failed AUDIT ("Paperspace Viewport
                 // Visual Style Not Valid", corpus G0 `c003`, `c081` saved as 2004).
+                // AWE (T738): from R2000: that application's 2000 file lists
+                // the styles and the materials below in the same layout.
                 ObjectType::VisualStyle(_) => {
-                    (self.dxf_version >= DxfVersion::AC1018
+                    (self.dxf_version >= DxfVersion::AC1015
                         || self.document.dwg_source_version == Some(self.dxf_version))
                         && self.document.classes.get_by_name("VISUALSTYLE").is_some()
                 }
@@ -1816,7 +1816,7 @@ impl<'a> DwgObjectWriter<'a> {
                 // application dropped them with their dictionaries and made new
                 // default materials under new handles.
                 ObjectType::Material(_) => {
-                    (self.dxf_version >= DxfVersion::AC1018
+                    (self.dxf_version >= DxfVersion::AC1015
                         || self.document.dwg_source_version == Some(self.dxf_version))
                         && self.document.classes.get_by_name("MATERIAL").is_some()
                 }

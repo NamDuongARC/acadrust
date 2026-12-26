@@ -236,16 +236,17 @@ bitflags! {
         const NONE = 0;
         /// Top edge.
         const TOP = 1;
-        /// Right edge.
-        const RIGHT = 2;
+        /// Inside horizontal edges.
+        const INSIDE_HORIZONTAL = 2;
         /// Bottom edge.
         const BOTTOM = 4;
         /// Left edge.
         const LEFT = 8;
         /// Inside vertical edges.
         const INSIDE_VERTICAL = 16;
-        /// Inside horizontal edges.
-        const INSIDE_HORIZONTAL = 32;
+        /// Right edge. AWE (T742): 32 as in the cell styles of a TABLESTYLE;
+        /// it was 2, so the right border of an AutoCAD cell was not found.
+        const RIGHT = 32;
         /// All edges.
         const ALL = 63;
     }
@@ -419,6 +420,31 @@ impl CellBorder {
             double_spacing: 0.0,
             override_flags: BorderPropertyFlags::NONE,
         }
+    }
+
+    /// AWE (T742): takes the colour, line weight and visibility `from` overrides
+    /// and this border and `taken` do not. `true` when it took any.
+    fn inherit(&mut self, from: Option<&CellBorder>, taken: BorderPropertyFlags) -> bool {
+        use BorderPropertyFlags as B;
+        let Some(from) = from else {
+            return false;
+        };
+        let known = B::COLOR | B::LINE_WEIGHT | B::INVISIBILITY;
+        let new = from.override_flags & known & !self.override_flags & !taken;
+        if new.contains(B::COLOR) {
+            self.color = from.color;
+        }
+        // The flat layout has a weight next to every visibility.
+        if new.contains(B::LINE_WEIGHT)
+            || (new.contains(B::INVISIBILITY) && !self.override_flags.contains(B::LINE_WEIGHT))
+        {
+            self.line_weight = from.line_weight;
+        }
+        if new.contains(B::INVISIBILITY) {
+            self.invisible = from.invisible;
+        }
+        self.override_flags |= new;
+        !new.is_empty()
     }
 
     /// Creates a visible border with the given color.
@@ -826,6 +852,18 @@ pub struct CellStyle {
 }
 
 impl CellStyle {
+    /// AWE (T742): the border of an edge that is not one of the four outer ones.
+    fn additional_border(&self, edge: CellEdgeFlags) -> Option<&CellBorder> {
+        self.additional_borders
+            .iter()
+            .find(|(mask, _)| *mask == edge.bits())
+            .map(|(_, border)| border)
+    }
+
+    fn inside_vertical_border(&self) -> Option<&CellBorder> {
+        self.additional_border(CellEdgeFlags::INSIDE_VERTICAL)
+    }
+
     pub fn overridden(&self) -> CellStylePropertyFlags {
         if self.legacy_override_bits {
             self.property_flags
@@ -837,6 +875,89 @@ impl CellStyle {
 
     pub fn sets(&self, property: CellStylePropertyFlags) -> bool {
         self.overridden().contains(property)
+    }
+
+    /// AWE (T742): the visibility bits of a flat style for the edges that
+    /// override it: the bit is set, or the edge is hidden. A line weight alone
+    /// says nothing of the visibility.
+    pub(crate) fn own_visibility_bits(&self) -> i32 {
+        let mut bits = 0;
+        for (weight, border) in [
+            (0x400, &self.top_border),
+            (0x800, &self.right_border),
+            (0x1000, &self.bottom_border),
+            (0x2000, &self.left_border),
+        ] {
+            let visibility = weight << 4;
+            if self.override_flags & weight != 0
+                && (self.override_flags & visibility != 0 || border.invisible)
+            {
+                bits |= visibility;
+            }
+        }
+        bits
+    }
+
+    /// AWE (T742): `true` for a style built in memory with the flat override
+    /// bits but without [`Self::legacy_override_bits`]: it has no trace of the
+    /// R2010+ layout, and its values are named by the flat bits and by no
+    /// R2010+ bit. A value both layouts or neither explain decides nothing.
+    fn has_flat_word(&self) -> bool {
+        use CellStylePropertyFlags as P;
+        let word = self.override_flags;
+        let borders = [
+            (0x40, 0x400, &self.top_border),
+            (0x80, 0x800, &self.right_border),
+            (0x100, 0x1000, &self.bottom_border),
+            (0x200, 0x2000, &self.left_border),
+        ];
+        // The readers of the R2010+ layout leave at least one of these.
+        if word == 0
+            || !self.property_flags.is_empty()
+            || self.content_format_override_flags != 0
+            || self.content_property_flags != 0
+            || self.value_data_type != 0
+            || !self.value_format.is_empty()
+            || self.margin_override_flags != 0
+            || self.rotation != 0.0
+            || !self.applied_border_edges.is_empty()
+            || !self.additional_borders.is_empty()
+            || borders.iter().any(|(.., b)| !b.override_flags.is_empty())
+        {
+            return false;
+        }
+        let mut flat = false;
+        for (set, bit, property) in [
+            (self.alignment != 0, 0x01, P::ALIGNMENT),
+            (
+                !matches!(self.background_color, Color::ByBlock | Color::None),
+                0x04,
+                P::BACKGROUND_COLOR,
+            ),
+            (self.content_color != Color::ByBlock, 0x08, P::CONTENT_COLOR),
+            (
+                self.text_style_handle.is_some() || !self.text_style_name.is_empty(),
+                0x10,
+                P::TEXT_STYLE,
+            ),
+            (
+                self.text_height.to_bits() != 0.18_f64.to_bits(),
+                0x20,
+                P::TEXT_HEIGHT,
+            ),
+        ] {
+            if set {
+                match (word & bit != 0, word as u32 & property.bits() != 0) {
+                    (true, false) => flat = true,
+                    (false, true) => return false,
+                    _ => {}
+                }
+            }
+        }
+        flat || borders.iter().any(|(color, weight, b)| {
+            (word & color != 0 && b.color != Color::ByBlock)
+                || (word & weight != 0 && (b.line_weight != LineWeight::ByLayer || b.invisible))
+        })
     }
 
     /// Creates a default cell style.
@@ -1101,6 +1222,7 @@ impl TableCell {
                     content.color = own.content_color;
                 }
             }
+            let own_visibility = own.own_visibility_bits();
             if let Some(style) = cell.style.as_mut() {
                 if p.contains(P::BACKGROUND_COLOR) && !style.fill_enabled {
                     style.background_color = Color::ByBlock;
@@ -1120,8 +1242,10 @@ impl TableCell {
                         border.override_flags |= BorderPropertyFlags::COLOR;
                     }
                     if own.override_flags & weight_bit != 0 {
-                        border.override_flags |=
-                            BorderPropertyFlags::LINE_WEIGHT | BorderPropertyFlags::INVISIBILITY;
+                        border.override_flags |= BorderPropertyFlags::LINE_WEIGHT;
+                    }
+                    if own_visibility & (weight_bit << 4) != 0 {
+                        border.override_flags |= BorderPropertyFlags::INVISIBILITY;
                     }
                     if own.override_flags & (color_bit | weight_bit) != 0 {
                         style.applied_border_edges |= edge;
@@ -1162,6 +1286,16 @@ impl TableCell {
         use CellStylePropertyFlags as P;
         if self.style.as_ref().is_some_and(|s| s.legacy_override_bits) {
             return std::borrow::Cow::Borrowed(self);
+        }
+        if self.style.as_ref().is_some_and(CellStyle::has_flat_word) {
+            let mut cell = self.clone();
+            if let Some(style) = cell.style.as_mut() {
+                style.legacy_override_bits = true;
+                style.property_flags |= legacy_override_properties(style.override_flags);
+                // Its line-weight bits stand for the visibility too.
+                style.override_flags |= flat_visibility_bits(style.override_flags);
+            }
+            return std::borrow::Cow::Owned(cell);
         }
         let own = self.style.as_ref();
         let row = row.filter(|s| !s.legacy_override_bits);
@@ -1236,6 +1370,12 @@ impl TableCell {
                     BorderPropertyFlags::LINE_WEIGHT | BorderPropertyFlags::INVISIBILITY,
                 ) {
                     flags |= weight_bit;
+                    if border
+                        .override_flags
+                        .contains(BorderPropertyFlags::INVISIBILITY)
+                    {
+                        flags |= weight_bit << 4;
+                    }
                     target.line_weight = border.line_weight;
                     target.invisible = border.invisible;
                 }
@@ -1251,6 +1391,18 @@ impl TableCell {
         let mut cell = self.clone();
         cell.style = Some(legacy);
         std::borrow::Cow::Owned(cell)
+    }
+
+    /// AWE (T742): the edge byte of the flat cell (DXF 172): 1 top, 2 right,
+    /// 4 bottom, 8 left for each edge with an override of its own. Bits above
+    /// those are kept as read.
+    pub fn flat_edge_flags(&self) -> u8 {
+        let flags = self
+            .style
+            .as_ref()
+            .filter(|s| s.legacy_override_bits)
+            .map_or(0, |s| s.override_flags);
+        (self.edge_flags & !0x0F) | flat_edges(flags & 0x3FFF)
     }
 
     /// AWE (T305): `true` when [`Self::legacy_layout`] cannot keep part of
@@ -1867,6 +2019,259 @@ impl Table {
     pub fn sync_merged_ranges_from_cells(&mut self) {
         let ranges = self.canonical_merged_ranges();
         self.merged_ranges = ranges;
+    }
+
+    /// AWE (T742): AutoCAD keeps the right border of a flat cell in the left edge
+    /// of the next cell and the bottom border in the top edge of the cell below.
+    /// Gives each of those borders to the cell it came from as well: the R2010+
+    /// layout is read cell by cell, and AutoCAD reports a border for both cells.
+    ///
+    /// Only edges the edge flags (172) name are taken, so nothing changes in
+    /// cells of earlier AWE builds. A property the cell overrides itself stays,
+    /// and an edge along a merge over several cells is left as it is.
+    pub(crate) fn join_flat_edges(&mut self) {
+        for r in 0..self.rows.len() {
+            for c in 0..self.rows[r].cells.len() {
+                let cell = &self.rows[r].cells[c];
+                if cell.merged != 0 {
+                    continue;
+                }
+                let width = cell.merge_width.max(1) as usize;
+                let height = cell.merge_height.max(1) as usize;
+                let own = |row: usize, column: usize, edge: u8| {
+                    let next = self.rows.get(row)?.cells.get(column)?;
+                    if next.merged != 0 || next.edge_flags & edge == 0 {
+                        return None;
+                    }
+                    let style = next.style.as_ref().filter(|s| s.legacy_override_bits)?;
+                    // The bits of the edge at the places of the top edge.
+                    Some(if edge == 8 {
+                        (style.override_flags >> 3, style.left_border.clone())
+                    } else {
+                        (style.override_flags, style.top_border.clone())
+                    })
+                };
+                let right = (height == 1).then(|| own(r, c + width, 8)).flatten();
+                let bottom = (width == 1).then(|| own(r + height, c, 1)).flatten();
+                for (edge, shift, border) in [(2u8, 1i32, right), (4, 2, bottom)] {
+                    let Some((word, border)) = border.filter(|(word, _)| word & 0x440 != 0) else {
+                        continue;
+                    };
+                    let cell = &mut self.rows[r].cells[c];
+                    if cell.style.as_ref().is_some_and(|s| !s.legacy_override_bits) {
+                        continue;
+                    }
+                    let style = cell.style.get_or_insert_with(|| {
+                        let mut style = CellStyle::new();
+                        style.legacy_override_bits = true;
+                        style
+                    });
+                    let free = word & !(style.override_flags >> shift);
+                    let target = if edge == 2 {
+                        &mut style.right_border
+                    } else {
+                        &mut style.bottom_border
+                    };
+                    let mut taken = 0;
+                    if free & 0x40 != 0 {
+                        taken |= 0x40;
+                        target.color = border.color;
+                    }
+                    // The visibility goes with the line weight.
+                    if free & 0x400 != 0 {
+                        taken |= 0x400 | (word & 0x4000);
+                        target.line_weight = border.line_weight;
+                        target.invisible = border.invisible;
+                    }
+                    if taken != 0 {
+                        style.override_flags |= taken << shift;
+                        cell.edge_flags |= edge;
+                    }
+                }
+            }
+        }
+    }
+
+    /// AWE (T742): the table with the borders of its row styles in its cells, for
+    /// the flat layout. A 2010+ table keeps borders set for the whole table in
+    /// the styles of its rows, which the flat layout does not have.
+    ///
+    /// As AutoCAD 2023 writes them: every cell gets its left and top border, the
+    /// last column its right one, the last row its bottom one. The top border of
+    /// a row is also the bottom one of the row above. A border of the cell itself,
+    /// or of the neighbour on the same edge, wins.
+    pub(crate) fn with_row_borders(&self) -> std::borrow::Cow<'_, Table> {
+        let set = |row: usize| {
+            let style = self.rows.get(row)?.style.as_ref()?;
+            (!style.legacy_override_bits).then_some(style)
+        };
+        if !(0..self.rows.len()).filter_map(set).any(|style| {
+            [
+                &style.top_border,
+                &style.right_border,
+                &style.bottom_border,
+                &style.left_border,
+            ]
+            .into_iter()
+            .chain(style.inside_vertical_border())
+            .any(|border| !border.override_flags.is_empty())
+        }) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let ranges = self.canonical_merged_ranges();
+        let index = MergedCellIndex::new(self, &ranges);
+        let range_of = |row, column| index.first(row, column).and_then(|i| ranges.get(i));
+        // The style of a cell, or of the merged cell that covers it.
+        let own = |row: usize, column: usize| {
+            let (row, column) = range_of(row, column)
+                .map_or((row, column), |range| (range.top_row, range.left_col));
+            self.rows.get(row)?.cells.get(column)?.style.as_ref()
+        };
+        let mut table = self.clone();
+        for r in 0..self.rows.len() {
+            for c in 0..self.rows[r].cells.len() {
+                let (mut bottom_row, mut right_column) = (r, c);
+                if let Some(range) = range_of(r, c) {
+                    if (range.top_row, range.left_col) != (r, c) {
+                        continue;
+                    }
+                    (bottom_row, right_column) = (range.bottom_row, range.right_col);
+                }
+                let style = self.rows[r].cells[c].style.as_ref();
+                if style.is_some_and(|s| s.legacy_override_bits || s.has_flat_word()) {
+                    continue;
+                }
+                let mut new = style.cloned().unwrap_or_default();
+                let above = r.checked_sub(1);
+                let before = c.checked_sub(1);
+                let taken = above
+                    .and_then(|row| own(row, c))
+                    .map_or(BorderPropertyFlags::NONE, |s| {
+                        s.bottom_border.override_flags
+                    });
+                let mut changed = false;
+                for from in [
+                    set(r).map(|s| &s.top_border),
+                    above.and_then(set).map(|s| &s.bottom_border),
+                ] {
+                    changed |= new.top_border.inherit(from, taken);
+                }
+                let taken = before
+                    .and_then(|column| own(r, column))
+                    .map_or(BorderPropertyFlags::NONE, |s| s.right_border.override_flags);
+                let from = if c == 0 {
+                    set(r).map(|s| &s.left_border)
+                } else {
+                    set(r).and_then(CellStyle::inside_vertical_border)
+                };
+                changed |= new.left_border.inherit(from, taken);
+                if right_column + 1 >= self.columns.len() {
+                    let from = set(r).map(|s| &s.right_border);
+                    changed |= new.right_border.inherit(from, BorderPropertyFlags::NONE);
+                }
+                if bottom_row + 1 >= self.rows.len() {
+                    let from = set(bottom_row).map(|s| &s.bottom_border);
+                    changed |= new.bottom_border.inherit(from, BorderPropertyFlags::NONE);
+                }
+                if changed {
+                    table.rows[r].cells[c].style = Some(new);
+                }
+            }
+        }
+        std::borrow::Cow::Owned(table)
+    }
+
+    /// AWE (T742): the colours the styles of all data rows have in common, as
+    /// the overrides of the table AutoCAD 2023 writes in a DXF (groups 93, 94);
+    /// `None` when there are none, or when the table has such overrides already.
+    ///
+    /// Only for the data rows, the only ones measured. The colours of the inside
+    /// borders are left out when they differ: which of the groups 64 and 63 is
+    /// the horizontal one is not known.
+    pub(crate) fn data_row_overrides(
+        &self,
+    ) -> Option<(
+        Option<LegacyTableStyleOverride>,
+        Option<LegacyBorderOverrides<Color>>,
+    )> {
+        fn common<T: PartialEq>(
+            rows: &[&CellStyle],
+            get: impl Fn(&CellStyle) -> Option<T>,
+        ) -> Option<T> {
+            let value = get(rows.first()?)?;
+            let same = rows.iter().all(|row| get(row).as_ref() == Some(&value));
+            same.then_some(value)
+        }
+        fn color(border: &CellBorder) -> Option<Color> {
+            let own = border.override_flags.contains(BorderPropertyFlags::COLOR);
+            own.then_some(border.color)
+        }
+        use CellStylePropertyFlags as P;
+
+        let colors = 0x3FE0;
+        if self.legacy_border_colors.is_some()
+            || (self.legacy_style_override.as_ref()).is_some_and(|s| s.flags & colors != 0)
+        {
+            return None;
+        }
+        let rows: Option<Vec<&CellStyle>> = self
+            .rows
+            .iter()
+            .filter(|row| row.style_id == 3)
+            .map(|row| row.style.as_ref().filter(|s| !s.legacy_override_bits))
+            .collect();
+        let rows = rows?;
+
+        let mut style = self.legacy_style_override.clone().unwrap_or_default();
+        let before = style.flags;
+        if let Some(text) = common(&rows, |s| {
+            s.sets(P::CONTENT_COLOR).then_some(s.content_color)
+        }) {
+            style.flags |= 0x80;
+            style.row_colors = vec![text];
+        }
+        if let Some((enabled, fill)) = common(&rows, |s| {
+            s.sets(P::BACKGROUND_COLOR)
+                .then_some((s.fill_enabled, s.background_color))
+        }) {
+            style.flags |= 0x400;
+            style.row_fill_none = vec![!enabled];
+            if enabled {
+                style.flags |= 0x2000;
+                style.row_fill_colors = vec![fill];
+            }
+        }
+
+        let inside = common(&rows, |s| {
+            let vertical = s.inside_vertical_border().and_then(color)?;
+            let horizontal = s.additional_border(CellEdgeFlags::INSIDE_HORIZONTAL);
+            (horizontal.and_then(color) == Some(vertical)).then_some(vertical)
+        });
+        let mut borders = LegacyBorderOverrides::default();
+        for (bit, value) in [
+            inside,
+            common(&rows, |s| color(&s.right_border)),
+            common(&rows, |s| color(&s.bottom_border)),
+            inside,
+            common(&rows, |s| color(&s.left_border)),
+            // Below the first row it is the bottom border of the row above.
+            rows.first().and_then(|s| color(&s.top_border)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(value) = value {
+                borders.flags |= 0x1000 << bit;
+                borders.values.push(value);
+            }
+        }
+        if style.flags == before && borders.flags == 0 {
+            return None;
+        }
+        Some((
+            (style.flags != 0).then_some(style),
+            (borders.flags != 0).then_some(borders),
+        ))
     }
 
     pub(crate) fn sync_cells_from_merged_ranges(&mut self) {
@@ -3092,6 +3497,72 @@ pub fn legacy_override_properties(flags: i32) -> CellStylePropertyFlags {
     properties
 }
 
+/// AWE (T742): the visibility bits (`0x4000` top, `0x8000` right, `0x10000`
+/// bottom, `0x20000` left) for the line-weight bits of a flat override word: a
+/// flat DWG cell gets the visibility of every edge with a weight.
+pub(crate) fn flat_visibility_bits(flags: i32) -> i32 {
+    (flags & 0x3C00) << 4
+}
+
+/// AWE (T742): the edges (1 top, 2 right, 4 bottom, 8 left) a flat override
+/// word gives a colour, a line weight or a visibility.
+pub(crate) fn flat_edges(flags: i32) -> u8 {
+    [(0x4440, 1), (0x8880, 2), (0x11100, 4), (0x22200, 8)]
+        .into_iter()
+        .filter(|(mask, _)| flags & mask != 0)
+        .fold(0, |edges, (_, edge)| edges | edge)
+}
+
+/// AWE (T742): in one row of flat cells, gives the right border of a cell to
+/// the left edge of the next cell, where AutoCAD keeps it. It stays when there
+/// is no next cell, when that cell overrides the same property itself, and
+/// next to a merge over several rows.
+pub(crate) fn share_right_borders(cells: &mut [std::borrow::Cow<'_, TableCell>]) {
+    for c in 0..cells.len() {
+        let cell = &cells[c];
+        let next = c + cell.merge_width.max(1) as usize;
+        let Some(style) = cell.style.as_ref().filter(|s| s.legacy_override_bits) else {
+            continue;
+        };
+        if style.override_flags & 0x880 == 0
+            || cell.merge_height > 1
+            || cells.get(next).is_none_or(|n| n.merged != 0)
+        {
+            continue;
+        }
+        let taken = cells[next].style.as_ref().map_or(0, |s| s.override_flags);
+        let border = style.right_border.clone();
+        let mut moved = 0;
+        for (right, left) in [(0x80, 0x200), (0x800, 0x2000)] {
+            if style.override_flags & right != 0 && taken & left == 0 {
+                moved |= right;
+            }
+        }
+        if moved == 0 {
+            continue;
+        }
+        if moved & 0x800 != 0 {
+            moved |= style.override_flags & 0x8000;
+        }
+        if let Some(own) = cells[c].to_mut().style.as_mut() {
+            own.override_flags &= !moved;
+        }
+        let target = cells[next].to_mut().style.get_or_insert_with(|| {
+            let mut s = CellStyle::new();
+            s.legacy_override_bits = true;
+            s
+        });
+        if moved & 0x80 != 0 {
+            target.left_border.color = border.color;
+        }
+        if moved & 0x800 != 0 {
+            target.left_border.line_weight = border.line_weight;
+            target.left_border.invisible = border.invisible;
+        }
+        target.override_flags |= moved << 2;
+    }
+}
+
 pub fn cell_override_bit(code: i32) -> Option<i32> {
     Some(match code {
         170 => 0x01,
@@ -3104,10 +3575,15 @@ pub fn cell_override_bit(code: i32) -> Option<i32> {
         65 => 0x80,
         66 => 0x100,
         68 => 0x200,
-        279 | 289 => 0x400,
-        275 | 285 => 0x800,
-        276 | 286 => 0x1000,
-        278 | 288 => 0x2000,
+        279 => 0x400,
+        275 => 0x800,
+        276 => 0x1000,
+        278 => 0x2000,
+        // AWE (T742): the visibility, with the line weight it comes with.
+        289 => 0x4400,
+        285 => 0x8800,
+        286 => 0x11000,
+        288 => 0x22000,
         _ => return None,
     })
 }

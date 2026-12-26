@@ -532,11 +532,12 @@ pub struct TableStyle {
     /// Owner handle.
     pub owner_handle: Handle,
 
-    /// Style name.
-    /// DXF code: 3
+    /// Style name: its key in the ACAD_TABLESTYLE dictionary. The record does
+    /// not store it (AWE, T742).
     pub name: String,
 
     /// Style description.
+    /// DXF code: 3
     pub description: String,
 
     /// Version flag.
@@ -631,7 +632,11 @@ impl TableStyle {
 
     /// Creates the standard TableStyle.
     pub fn standard() -> Self {
-        Self::new(Self::STANDARD)
+        // AWE (T742): the record of this style says `Standard` too.
+        Self {
+            description: Self::STANDARD.to_string(),
+            ..Self::new(Self::STANDARD)
+        }
     }
 
     /// Sets both margins uniformly.
@@ -732,8 +737,37 @@ fn legacy_rows_mut(style: &mut TableStyle) -> [&mut RowCellStyle; 3] {
     ]
 }
 
+/// AWE (T740): a DWG names the text style of a row by handle, a DXF by name.
+/// Fill in the one the file does not have, so the drawing can be saved as the
+/// other format. A handle that names no text style is left as it is.
+fn resolve_row_text_styles(document: &mut crate::document::CadDocument) {
+    use crate::objects::ObjectType;
+    let text_styles = &document.text_styles;
+    for object in document.objects.values_mut() {
+        let ObjectType::TableStyle(style) = object else {
+            continue;
+        };
+        for row in legacy_rows_mut(style) {
+            match row.text_style_handle.filter(|handle| !handle.is_null()) {
+                Some(handle) => {
+                    if let Some(entry) = text_styles.iter().find(|s| s.handle == handle) {
+                        row.text_style_name = entry.name.clone();
+                    }
+                }
+                None => {
+                    row.text_style_handle = text_styles
+                        .get(&row.text_style_name)
+                        .map(|entry| entry.handle)
+                        .filter(|handle| !handle.is_null());
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn restore_table_style_roundtrip(document: &mut crate::document::CadDocument) {
     use crate::objects::{DataObjectData, ObjectType, XRecordValue};
+    resolve_row_text_styles(document);
     let styles: Vec<_> = document
         .objects
         .iter()

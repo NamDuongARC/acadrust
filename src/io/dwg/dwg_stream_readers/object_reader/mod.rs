@@ -895,7 +895,7 @@ impl<'a> PrefixBitReader<'a> {
 
 /// Read a ModularShort (MS) from a byte slice.
 /// Returns (value, bytes_consumed).
-fn read_modular_short(data: &[u8]) -> Result<(usize, usize)> {
+pub(crate) fn read_modular_short(data: &[u8]) -> Result<(usize, usize)> {
     read_modular_unsigned(data, 2, 15)
 }
 

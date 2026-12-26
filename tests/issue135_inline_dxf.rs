@@ -217,14 +217,37 @@ fn unsupported_dxf_nodes_cannot_silently_become_partial_typed_groups() {
             .into_iter()
             .map(|(code, value)| format!("{code}\n{value}\n"))
             .collect::<String>();
-        let error = DxfReader::from_reader(Cursor::new(text.into_bytes()))
+        // AWE (T738): the object used to refuse the whole file. It is kept with
+        // all its groups and a warning, never as a typed group with fewer nodes.
+        let document = DxfReader::from_reader(Cursor::new(text.into_bytes()))
             .unwrap()
             .read()
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("Unsupported DXF constraint node class AcFutureConstraint"),
-            "{error}"
-        );
+            .unwrap();
+        assert!(!document.objects.values().any(|object| matches!(
+            object,
+            ObjectType::Associative(object)
+                if matches!(object.data, AssociativeData::ConstraintGroup(_))
+        )));
+        let raw = document
+            .objects
+            .values()
+            .find_map(|object| match object {
+                ObjectType::Unknown {
+                    raw_dxf_codes: Some(codes),
+                    ..
+                } => Some(codes),
+                _ => None,
+            })
+            .expect("the object is kept raw");
+        let has = |code: i32, value: &str| {
+            raw.iter()
+                .any(|(c, v)| i64::from(*c) == i64::from(code) && v.trim() == value)
+        };
+        assert!(has(1, "AcFutureConstraint"), "{raw:?}");
+        assert!(has(40, "12.5"), "{raw:?}");
+        assert!(document.notifications.iter().any(|n| {
+            n.message
+                .contains("Unsupported DXF constraint node class AcFutureConstraint")
+        }));
     }
 }

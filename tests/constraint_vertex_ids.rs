@@ -90,6 +90,20 @@ fn assigns_vertex_ids_along_open_constraint_edge_chain() {
     assert_eq!(vertex_ids(&document, host), vec![10, 11, 12]);
 }
 
+/// AWE (T742): edges 7-5 and 5-6 of a triangle numbered 5, 6, 7; the edge 6-7
+/// carries no constraint, so the chain starts at the last vertex.
+#[test]
+fn a_chain_that_starts_mid_way_round_a_closed_polyline_is_turned_back() {
+    let mut document = CadDocument::new();
+    let host = constrained_polyline(&mut document, 3, true);
+    for (from, to) in [(7, 5), (5, 6)] {
+        add_edge_dependency(&mut document, host, from, to);
+    }
+
+    assert_eq!(document.restore_constraint_vertex_ids(), 1);
+    assert_eq!(vertex_ids(&document, host), vec![5, 6, 7]);
+}
+
 #[test]
 fn keeps_existing_vertex_ids() {
     let mut document = CadDocument::new();

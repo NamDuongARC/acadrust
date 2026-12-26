@@ -376,3 +376,61 @@ fn properties_table_numeric_rows_roundtrip_in_dxf_and_dwg() {
         .to_string();
     assert!(error.contains("unsupported value type"), "{error}");
 }
+
+/// AWE (T738): the extension data of a polar stretch action has no known DXF
+/// layout. The action is kept as raw groups; it used to refuse the drawing.
+#[test]
+fn polar_stretch_extension_data_is_kept_raw_in_dxf() {
+    let doc = read(include_bytes!("fixtures/dynamic-blocks/polar.dwg"));
+    let dxf = DxfWriter::new(&doc).write_to_vec().unwrap();
+    let text = String::from_utf8_lossy(&dxf);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut patched = String::new();
+    let mut inside = false;
+    let mut changed = 0;
+    for pair in lines.chunks_exact(2) {
+        let code = pair[0].trim();
+        if matches!(code, "0" | "100") {
+            inside = pair[1] == "AcDbBlockPolarStretchAction";
+        }
+        let extension = inside && code == "77";
+        changed += usize::from(extension);
+        let value = if extension { "1" } else { pair[1] };
+        patched.push_str(&format!("{}\r\n{value}\r\n", pair[0]));
+    }
+    assert!(changed > 0);
+
+    let raw = |doc: &CadDocument| {
+        let mut kept: Vec<_> = doc
+            .objects
+            .iter()
+            .filter_map(|(handle, object)| match object {
+                ObjectType::Unknown {
+                    type_name,
+                    owner,
+                    raw_dxf_codes: Some(codes),
+                    ..
+                } if type_name == "BLOCKPOLARSTRETCHACTION" => {
+                    let codes: Vec<_> = codes.iter().map(|(code, _)| *code).collect();
+                    Some((handle.value(), *owner, codes))
+                }
+                _ => None,
+            })
+            .collect();
+        kept.sort_by_key(|entry| entry.0);
+        kept
+    };
+    let first = DxfReader::from_reader(Cursor::new(patched.into_bytes()))
+        .unwrap()
+        .read()
+        .unwrap();
+    let kept = raw(&first);
+    assert_eq!(kept.len(), changed);
+    for writer in [DxfWriter::new(&first), DxfWriter::new_binary(&first)] {
+        let again = DxfReader::from_reader(Cursor::new(writer.write_to_vec().unwrap()))
+            .unwrap()
+            .read()
+            .unwrap();
+        assert_eq!(raw(&again), kept);
+    }
+}

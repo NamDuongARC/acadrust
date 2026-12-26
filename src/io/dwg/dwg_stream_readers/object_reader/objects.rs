@@ -443,7 +443,9 @@ pub(super) fn read_named_table_cell_style(reader: &mut DwgMergedReader) -> Named
 pub fn read_table_style(reader: &mut DwgMergedReader, version: DwgVersion) -> TableStyle {
     let mut value = TableStyle::new("");
     if !version.r2010_plus() {
-        value.name = reader.read_variable_text();
+        // AWE (T742): the text of the record is the description; the name is
+        // the dictionary key (`CadDocument::name_table_styles`).
+        value.description = reader.read_variable_text();
         value.flow_direction = crate::objects::TableFlowDirection::from(reader.read_bit_short());
         value.flags = crate::objects::TableStyleFlags::from_bits_retain(reader.read_bit_short());
         value.horizontal_margin = reader.read_bit_double();
@@ -457,7 +459,7 @@ pub fn read_table_style(reader: &mut DwgMergedReader, version: DwgVersion) -> Ta
         return value;
     }
     value.modern_unknown_byte = reader.read_byte();
-    value.name = reader.read_variable_text();
+    value.description = reader.read_variable_text();
     value.modern_unknown_long1 = reader.read_bit_long();
     // The R2010+ table style flags (title / header suppressed).
     // AWE (T20/F5): bit 8 is not a table style flag (the writer strips it from
@@ -470,8 +472,12 @@ pub fn read_table_style(reader: &mut DwgMergedReader, version: DwgVersion) -> Ta
     value.modern_unknown_long2 = reader.read_bit_long();
     value.modern_cell_style_handle = Handle::from(reader.read_handle());
     let modern_style = read_named_table_cell_style(reader);
-    value.horizontal_margin = modern_style.cell_style.horizontal_margin;
-    value.vertical_margin = modern_style.cell_style.vertical_margin;
+    // AWE (T742): a style without margins of its own has the default ones
+    // (AutoCAD writes them as 0.06 in groups 40 and 41 of a DXF), not 0.
+    if modern_style.cell_style.margin_override_flags != 0 {
+        value.horizontal_margin = modern_style.cell_style.horizontal_margin;
+        value.vertical_margin = modern_style.cell_style.vertical_margin;
+    }
     apply_cell_style_to_row(&mut value.data_row_style, &modern_style.cell_style);
     value.modern_style = Some(modern_style);
     let override_count = safe_count(reader.read_bit_long(), reader).min(64);

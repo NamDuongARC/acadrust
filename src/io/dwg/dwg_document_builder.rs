@@ -1454,12 +1454,13 @@ impl DwgDocumentBuilder {
             // Restore it before deduplication and INSERT name resolution.
             // AWE (T734): definitions with constraint parameters carry the name
             // under AcDbDynamicBlockTrueName2 instead (cons-ac1018.dwg).
+            // AWE (T739): the rules are shared with the DXF reader.
+            use crate::document::true_names;
             let true_name_apps: Vec<u64> = parsed_entries
                 .iter()
                 .filter_map(|entry| match entry {
                     ParsedEntry::AppId(handle, data)
-                        if data.name == "AcDbDynamicBlockTrueName"
-                            || data.name == "AcDbDynamicBlockTrueName2" =>
+                        if true_names::is_true_name_app(&data.name) =>
                     {
                         Some(*handle)
                     }
@@ -1469,7 +1470,7 @@ impl DwgDocumentBuilder {
             if !true_name_apps.is_empty() {
                 for entry in &mut parsed_entries {
                     if let ParsedEntry::Block(handle, data) = entry {
-                        if !data.name.starts_with("*U") {
+                        if !true_names::may_hide_true_name(&data.name) {
                             continue;
                         }
                         let name = document
@@ -1485,16 +1486,7 @@ impl DwgDocumentBuilder {
                                     |_| None,
                                 )
                             })
-                            .and_then(|values| {
-                                values.into_iter().find_map(|v| match v {
-                                    crate::xdata::XDataValue::String(s)
-                                        if !s.is_empty() && !s.starts_with('*') =>
-                                    {
-                                        Some(s)
-                                    }
-                                    _ => None,
-                                })
-                            });
+                            .and_then(true_names::true_name);
                         if let Some(name) = name {
                             // Anonymous cached copies may retain the same XData.
                             // A live named definition already owns that identity.
@@ -2981,6 +2973,8 @@ impl DwgDocumentBuilder {
             }
         }
 
+        document.name_table_styles();
+
         document.resolve_xrecord_names();
 
         // Advanced material properties are not stored in the AcDbMaterial
@@ -3905,6 +3899,9 @@ impl DwgDocumentBuilder {
             // did not decode (it may be the real Standard), or when the header
             // or an entity whose style handle did not resolve still names it.
             Self::drop_unsourced_standard_dimstyle(document, &record_catalog, &source_dimstyles);
+            // AWE (T740): the same for the Standard text style, once the
+            // dimension style that points at it is settled.
+            Self::drop_unsourced_standard_text_style(document, &record_catalog, &maps.text_styles);
             let dimstyle_collisions: Vec<Handle> = document
                 .dim_styles
                 .iter()
@@ -4392,6 +4389,54 @@ impl DwgDocumentBuilder {
         document.dim_styles.remove("Standard").is_some()
     }
 
+    /// AWE (T740): remove the Standard text style the new document seeded when
+    /// the source DWG has text styles but none named Standard, as after
+    /// RENAME. `source_styles` holds the handle and name of the source STYLE
+    /// records that decoded.
+    ///
+    /// The style stays when a source STYLE record did not decode (it may be
+    /// the real Standard), when a header style is not a source style, or when
+    /// something still falls back to it. A renamed Standard keeps its handle,
+    /// which may be the seeded one's; a style that stays then gets its own.
+    fn drop_unsourced_standard_text_style(
+        document: &mut CadDocument,
+        record_catalog: &[(u64, usize, i16, i16)],
+        source_styles: &HashMap<u64, String>,
+    ) {
+        if source_styles
+            .values()
+            .any(|name| name.eq_ignore_ascii_case("Standard"))
+        {
+            return;
+        }
+        let all_decoded = record_catalog
+            .iter()
+            .filter(|&&(_, _, _, type_code)| type_code == OBJ_STYLE)
+            .all(|(handle, _, _, _)| source_styles.contains_key(handle));
+        let header_styles = [
+            document.header.current_text_style_handle,
+            document.header.dim_text_style_handle,
+        ];
+        if all_decoded
+            && header_styles
+                .iter()
+                .all(|handle| source_styles.contains_key(&handle.value()))
+            && crate::document::seeded_text_style::drop_seeded_text_style(document)
+        {
+            return;
+        }
+        let shared = document
+            .text_styles
+            .get("Standard")
+            .is_some_and(|style| source_styles.contains_key(&style.handle.value()));
+        if shared {
+            let handle = document.allocate_handle();
+            if let Some(style) = document.text_styles.get_mut("Standard") {
+                style.handle = handle;
+            }
+        }
+    }
+
     fn block_entity_chain(
         first: u64,
         last: u64,
@@ -4857,6 +4902,11 @@ impl DwgDocumentBuilder {
                     );
                     let mut e = crate::entities::Table::default();
                     e.common = entity_common;
+                    // AWE (T742): AutoCAD rejects this record, so a save to the
+                    // same version must not copy it.
+                    if data.borders_of_old_awe {
+                        e.common.raw_record = None;
+                    }
                     e.insertion_point = data.insert.insert_point;
                     e.normal = data.insert.normal;
                     e.horizontal_direction = data.horizontal_direction;

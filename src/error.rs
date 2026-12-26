@@ -77,6 +77,11 @@ pub enum DxfError {
     #[error("Not implemented: {0}")]
     NotImplemented(String),
 
+    /// AWE (T742): an ACAD_TABLE did not read back as it was written; the
+    /// drawing was not saved.
+    #[error("Table {0:X} did not read back as written")]
+    TableNotReadBack(u64),
+
     /// Error importing external CAD format (STL, COLLADA, STEP, IGES)
     #[cfg(feature = "import")]
     #[error("Import error: {0}")]

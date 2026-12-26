@@ -3539,6 +3539,8 @@ impl<'a> DwgObjectWriter<'a> {
                 .iter()
                 .map(|(edge, border)| (*edge, border)),
         );
+        // AWE (T742): in the order of the edge numbers, as AutoCAD writes them.
+        borders.sort_by_key(|(edge, _)| *edge);
         self.writer.write_bit_long(borders.len() as i32);
         for (edge, border) in borders {
             self.writer.write_bit_long(edge as i32);
@@ -3755,7 +3757,7 @@ impl<'a> DwgObjectWriter<'a> {
             CellType::Text => 1,
         };
         self.writer.write_bit_short(cell_type);
-        self.writer.write_byte(cell.edge_flags);
+        self.writer.write_byte(cell.flat_edge_flags());
         self.writer.write_bit(cell.merged != 0);
         self.writer.write_bit(cell.auto_fit);
         self.writer.write_bit_long(cell.merge_width);
@@ -3796,17 +3798,29 @@ impl<'a> DwgObjectWriter<'a> {
                 }
             }
         }
-        self.writer.write_bit(cell.style.is_some());
-        if let Some(style) = &cell.style {
-            // AWE (T305): before R2007 the override word ends at the left
-            // border line weight (0x2000). A cell read from DXF can carry
-            // later bits (an AutoCAD 2018 DXF writes 0x40021 where its 2004
-            // save writes 0x21); no data follows them here, so they go.
-            let flags = if self.version.r2007_plus() {
-                style.override_flags
+        // AWE (T305): before R2007 the override word has no bits above the
+        // borders. A cell read from DXF can carry them (an AutoCAD 2018 DXF
+        // writes 0x40021 where its 2004 save writes 0x21); no data follows
+        // them here, so they go.
+        // AWE (T742): the visibility of a border has its own bit, which names
+        // the value after the line weight. Without it AutoCAD lost its place
+        // and rejected the drawing (ErrorStatus=53). A cell with nothing to
+        // override has no style block.
+        let word = |style: &CellStyle| {
+            let own = if self.version.r2007_plus() {
+                style.override_flags & !0x3C000
             } else {
                 style.override_flags & 0x3FFF
             };
+            own | table::flat_visibility_bits(own)
+        };
+        let style = cell
+            .style
+            .as_ref()
+            .filter(|style| word(style) != 0 || cell.virtual_edge != 0);
+        self.writer.write_bit(style.is_some());
+        if let Some(style) = style {
+            let flags = word(style);
             self.writer.write_bit_long(flags);
             self.writer.write_byte(cell.virtual_edge as u8);
             if flags & 0x01 != 0 {
@@ -3841,7 +3855,7 @@ impl<'a> DwgObjectWriter<'a> {
                 }
                 if flags & lw_bit != 0 {
                     self.writer.write_bit_short(border.line_weight.as_i16());
-                    self.writer.write_bit_short((!border.invisible) as i16);
+                    self.writer.write_bit_short(border.invisible as i16);
                 }
             }
         }
@@ -4147,13 +4161,23 @@ impl<'a> DwgObjectWriter<'a> {
                 DwgReferenceType::HardPointer,
                 e.table_style_handle.map(|h| h.value()).unwrap_or(0),
             );
-            for row in &e.rows {
-                for (c, cell) in row.cells.iter().enumerate() {
-                    // AWE (T305): a cell read from the R2010+ layout is
-                    // written with the flat override bits, as AutoCAD does.
-                    let column = e.columns.get(c).and_then(|col| col.style.as_ref());
-                    let cell = self.legacy_table_cell(cell, row.style.as_ref(), column);
-                    self.write_table_cell_data(&cell);
+            // AWE (T742): the borders of the row styles go to the cells.
+            let flat = e.with_row_borders();
+            for row in &flat.rows {
+                // AWE (T305): a cell read from the R2010+ layout is written
+                // with the flat override bits, as AutoCAD does.
+                let mut cells: Vec<_> = row
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .map(|(c, cell)| {
+                        let column = e.columns.get(c).and_then(|col| col.style.as_ref());
+                        self.legacy_table_cell(cell, row.style.as_ref(), column)
+                    })
+                    .collect();
+                table::share_right_borders(&mut cells);
+                for cell in &cells {
+                    self.write_table_cell_data(cell);
                 }
             }
             self.writer.write_bit(e.legacy_style_override.is_some());
@@ -6253,6 +6277,67 @@ mod tests {
         r.write_cm_true_color(&Color::Index(5));
         assert_eq!(
             cell_main_stream(DxfVersion::AC1015, &cell),
+            r.to_bytes_snapshot()
+        );
+    }
+
+    // AWE (T742): cell (4,0) of a table AutoCAD 2023 saved as 2004 has the
+    // edge flags 0x0D and the word 0x77740; each edge is its colour, its line
+    // weight and 0 for a visible border.
+    #[test]
+    fn cell_borders_are_laid_out_as_in_a_2004_drawing_of_autocad() {
+        use crate::types::LineWeight;
+        for invisible in [false, true] {
+            let mut cell = TableCell::new();
+            cell.contents.push(CellContent::text("x"));
+            let mut style = CellStyle::new();
+            style.legacy_override_bits = true;
+            style.override_flags = 0x3740;
+            for border in [
+                &mut style.top_border,
+                &mut style.bottom_border,
+                &mut style.left_border,
+            ] {
+                border.color = Color::Index(1);
+                border.line_weight = LineWeight::from_value(50);
+                border.invisible = invisible;
+            }
+            cell.style = Some(style);
+            for version in [DxfVersion::AC1015, DxfVersion::AC1018] {
+                let mut r = reference(version);
+                r.write_bit_short(1); // text cell
+                r.write_byte(0x0D); // edge flags: top, bottom, left
+                r.write_bit(false); // merged
+                r.write_bit(false); // auto fit
+                r.write_bit_long(1); // merge width
+                r.write_bit_long(1); // merge height
+                r.write_bit_double(0.0); // rotation
+                r.write_variable_text("x");
+                r.write_bit(true);
+                r.write_bit_long(0x37740);
+                r.write_byte(0); // virtual edge
+                for _ in 0..3 {
+                    r.write_cm_true_color(&Color::Index(1));
+                    r.write_bit_short(50);
+                    r.write_bit_short(invisible as i16);
+                }
+                assert_eq!(cell_main_stream(version, &cell), r.to_bytes_snapshot());
+            }
+        }
+    }
+
+    #[test]
+    fn a_style_without_overrides_is_not_written() {
+        let mut cell = TableCell::new();
+        let mut style = CellStyle::new();
+        style.legacy_override_bits = true;
+        cell.style = Some(style);
+        let mut r = reference(DxfVersion::AC1018);
+        cell_head(&mut r, 1);
+        r.write_variable_text("");
+        r.write_bit(false); // no style
+        assert_eq!(
+            cell_main_stream(DxfVersion::AC1018, &cell),
             r.to_bytes_snapshot()
         );
     }

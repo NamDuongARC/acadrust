@@ -276,6 +276,11 @@ impl<'a> DxfWriter<'a> {
         // AWE (T140/V1): pre-R2007 lock position lives in `AcDbAttr` EED. Runs
         // before the table-handle pass, which numbers an APPID it registers.
         crate::io::attribute_lock::prepare_for_save(&mut prepared, output_version, true);
+        // AWE (T742): LWPOLYLINE vertex ids and their pre-R2010 record.
+        crate::io::dwg::dwg_writer::prepare_vertex_identifier_roundtrip(
+            &mut prepared,
+            output_version,
+        );
         // Table entries added after the document was built or read
         // (`Layer::new` + `layers.add`, `AppId::new` + `app_ids.add`) still
         // carry NULL handles. Written as they are, each becomes a `5 / 0`

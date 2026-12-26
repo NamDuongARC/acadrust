@@ -1469,7 +1469,9 @@ fn dwg_roundtrip_deep_r2000() {
     let rt = dwg_roundtrip(&doc);
     let report = compare_documents(&doc, &rt);
     assert_eq!(rt.classes.len(), 38);
-    assert_eq!(rt.objects.len(), 13);
+    // 13 and, AWE (T738), `ACAD_TABLESTYLE` and `ACAD_MLEADERSTYLE` with the
+    // `Standard` style of each, which the reference application keeps too.
+    assert_eq!(rt.objects.len(), 17);
 
     let expected_profile_changes = ["Object count mismatch:", "Class count mismatch:"];
     let unexpected = DiffReport {

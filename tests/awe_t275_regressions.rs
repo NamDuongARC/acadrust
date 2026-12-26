@@ -278,8 +278,9 @@ fn datatable_record(bytes: &[u8], version: DxfVersion, handle: Handle) -> DwgMer
 }
 
 /// The fixture's DATATABLE, saved as `version`, with its first column
-/// retyped to HardOwnerId (6): the reader has no codec for it and keeps the
-/// record bytes, as for the DATATABLE of `leaders-ac1018.dwg` (R10).
+/// retyped to SoftOwnerId (7): the reader has no codec for it and keeps the
+/// record bytes, as it did for the type 6 of `leaders-ac1018.dwg` (R10) before
+/// T738.
 fn datatable_without_codec(version: DxfVersion, dwg_version: DwgVersion) -> (CadDocument, Handle) {
     let native = DwgReader::from_stream(Cursor::new(
         include_bytes!("datatable/point_object_id.dwg").as_slice(),
@@ -306,7 +307,7 @@ fn datatable_without_codec(version: DxfVersion, dwg_version: DwgVersion) -> (Cad
     let mut patch = DwgBitWriter::new(dwg_version, version);
     patch.write_bytes(&raw);
     patch.set_position_in_bits(type_position);
-    patch.write_bit_long(6);
+    patch.write_bit_long(7);
     assert_eq!(patch.position_in_bits(), end, "the patch keeps the framing");
     patch.set_position_in_bits(raw.len() as i64 * 8);
     let raw = patch.into_bytes();

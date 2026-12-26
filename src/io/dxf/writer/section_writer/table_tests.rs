@@ -20,7 +20,7 @@ impl<W: DxfStreamWriter> SectionWriter<'_, W> {
                     .find(|range| range.contains(row_index, column_index));
                 let anchor_range = merged_range
                     .filter(|range| range.top_row == row_index && range.left_col == column_index);
-                self.write_table_cell(cell, anchor_range, merged_range.is_some())?;
+                self.write_table_cell(cell, [None; 2], anchor_range, merged_range.is_some())?;
             }
         }
         Ok(())

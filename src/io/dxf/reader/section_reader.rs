@@ -1392,6 +1392,17 @@ fn dynamic_dxf_value_set(
     }
 }
 
+/// AWE (T737): value set of a constraint parameter. The reference application writes the doubles as
+/// 141-144; older acadrust output as 128-131.
+fn dynamic_dxf_constraint_value_set(
+    fields: &DynamicDxfFields,
+    section: &str,
+) -> BlockParameterValueSet {
+    let has = |code| !fields.values(section, code).is_empty();
+    let double_code = if !has(141) && has(128) { 128 } else { 141 };
+    dynamic_dxf_value_set(fields, section, 96, double_code, 307)
+}
+
 fn dynamic_dxf_constraint(fields: &DynamicDxfFields) -> BlockConstraintParameter {
     BlockConstraintParameter {
         parameter: dynamic_dxf_two_point(fields),
@@ -1406,7 +1417,7 @@ fn dynamic_dxf_linear_constraint(fields: &DynamicDxfFields) -> BlockLinearConstr
         expression_name: fields.text(section, 305),
         expression_description: fields.text(section, 306),
         value: fields.f64(section, 140),
-        value_set: dynamic_dxf_value_set(fields, section, 96, 128, 307),
+        value_set: dynamic_dxf_constraint_value_set(fields, section),
     }
 }
 
@@ -1574,6 +1585,10 @@ pub struct SectionReader<'a> {
     failsafe: bool,
     skipped_records: usize,
     recovery_errors: Vec<SectionRecoveryError>,
+    /// AWE (T738): records kept as raw groups because their data did not decode.
+    preserved_records: Vec<SectionRecoveryError>,
+    /// AWE (T740): the STYLE table read has a record named Standard.
+    standard_text_style: bool,
 }
 
 /// A record-level error recovered by a section reader.
@@ -1592,6 +1607,8 @@ impl<'a> SectionReader<'a> {
             failsafe: false,
             skipped_records: 0,
             recovery_errors: Vec::new(),
+            preserved_records: Vec::new(),
+            standard_text_style: false,
         }
     }
 
@@ -1610,8 +1627,18 @@ impl<'a> SectionReader<'a> {
         self.skipped_records
     }
 
+    /// AWE (T740): whether the STYLE table read has a record named Standard.
+    pub(crate) fn standard_text_style(&self) -> bool {
+        self.standard_text_style
+    }
+
     pub fn take_recovery_errors(&mut self) -> Vec<SectionRecoveryError> {
         std::mem::take(&mut self.recovery_errors)
+    }
+
+    /// AWE (T738): the records kept as raw groups since the last call.
+    pub(crate) fn take_preserved_records(&mut self) -> Vec<SectionRecoveryError> {
+        std::mem::take(&mut self.preserved_records)
     }
 
     fn read_section_pair(&mut self) -> Result<Option<super::stream_reader::DxfCodePair>> {
@@ -4942,7 +4969,7 @@ impl<'a> SectionReader<'a> {
                     expression_description: fields.text(section, 306),
                     angle: fields.f64(section, 140),
                     orientation_on_both_grips: fields.bool(section, 280),
-                    value_set: dynamic_dxf_value_set(&fields, section, 96, 128, 307),
+                    value_set: dynamic_dxf_constraint_value_set(&fields, section),
                 })
             }
             "BLOCKDIAMETRICCONSTRAINTPARAMETER" | "BLOCKRADIALCONSTRAINTPARAMETER" => {
@@ -4956,7 +4983,7 @@ impl<'a> SectionReader<'a> {
                     expression_name: fields.text(section, 305),
                     expression_description: fields.text(section, 306),
                     distance: fields.f64(section, 140),
-                    value_set: dynamic_dxf_value_set(&fields, section, 96, 128, 307),
+                    value_set: dynamic_dxf_constraint_value_set(&fields, section),
                 };
                 if dxf_name == "BLOCKDIAMETRICCONSTRAINTPARAMETER" {
                     DynamicBlockData::DiametricConstraintParameter(value)
@@ -6336,8 +6363,17 @@ impl<'a> SectionReader<'a> {
             "DATATABLE" | "ACDBDATATABLE" => {
                 let section = "AcDbDataTable";
                 let flags = fields.i16(section, 70);
-                let column_count = fields.i32(section, 90).max(0).min(100_000);
+                let column_count = fields.i32(section, 90);
                 let row_count = fields.i32(section, 91);
+                // AWE (T738): a table that does not match its own counts is
+                // kept raw (`preserve_raw_object`) instead of being filled up
+                // with made-up cells or cut short.
+                let mismatch = |what: &str| {
+                    crate::error::DxfError::InvalidFormat(format!("DATATABLE with {what}"))
+                };
+                if !(0..=100_000).contains(&column_count) || !(0..=100_000).contains(&row_count) {
+                    return Err(mismatch("an unusable column or row count"));
+                }
                 let name = fields.string(section, 1);
                 let mut columns = Vec::new();
                 for _ in 0..column_count {
@@ -6350,8 +6386,19 @@ impl<'a> SectionReader<'a> {
                             ))
                         })?;
                     let name = fields.string(section, 2);
+                    let cell_code = match cell_type {
+                        DataTableCellType::Integer => 93,
+                        DataTableCellType::Double => 40,
+                        DataTableCellType::Text => 3,
+                        DataTableCellType::Point => 10,
+                        DataTableCellType::HardOwnerId => 360,
+                        _ => 331,
+                    };
                     let mut rows = Vec::new();
-                    for _ in 0..row_count.max(0).min(100_000) {
+                    for _ in 0..row_count {
+                        if !fields.has(section, cell_code) {
+                            return Err(mismatch("fewer cells than its row count"));
+                        }
                         let mut value = DataTableValue::default();
                         match cell_type {
                             DataTableCellType::Integer => value.integer = fields.i32(section, 93),
@@ -6360,6 +6407,9 @@ impl<'a> SectionReader<'a> {
                             DataTableCellType::Point => value.point = fields.point3(section, 10),
                             DataTableCellType::ObjectId => {
                                 value.handle = fields.handle(section, 331)
+                            }
+                            DataTableCellType::HardOwnerId => {
+                                value.handle = fields.handle(section, 360)
                             }
                             _ => unreachable!("cell type checked above"),
                         }
@@ -6370,6 +6420,12 @@ impl<'a> SectionReader<'a> {
                         name,
                         rows,
                     });
+                }
+                if [92, 93, 40, 3, 10, 331, 360]
+                    .into_iter()
+                    .any(|code| fields.has(section, code))
+                {
+                    return Err(mismatch("more cells than its columns and rows"));
                 }
                 ClassObjectData::DataTable(DataTable {
                     flags,
@@ -6975,6 +7031,14 @@ impl<'a> SectionReader<'a> {
             if pair.code == 0 {
                 let before = document.objects.len();
                 self.reader.record_xdata(true);
+                // AWE (T738): these readers can refuse a record they do not
+                // understand; its groups are kept until it is decoded.
+                let name = pair.value_string.as_str();
+                self.reader.log_record(
+                    is_dynamic_block_object_name(name)
+                        || is_associative_object_name(name)
+                        || is_class_object_name(name),
+                );
                 let result: Result<()> = (|| {
                     match pair.value_string.as_str() {
                         "DICTIONARY" => {
@@ -7328,6 +7392,24 @@ impl<'a> SectionReader<'a> {
                     }
                     Ok(())
                 })();
+                // AWE (T738): one object with data this reader has no codec
+                // for used to refuse the whole drawing. It is kept as raw
+                // groups instead, and written back unchanged. Errors of the
+                // stream itself still end the read.
+                let result = match result {
+                    Err(
+                        error @ (crate::error::DxfError::NotImplemented(_)
+                        | crate::error::DxfError::InvalidFormat(_)),
+                    ) => {
+                        if self.reader.rewind_record() {
+                            self.preserve_raw_object(&pair.value_string, &error, document)
+                        } else {
+                            Err(error)
+                        }
+                    }
+                    result => result,
+                };
+                self.reader.log_record(false);
                 if let Err(error) = result {
                     if self.failsafe {
                         self.recover_record(error)?;
@@ -9745,35 +9827,76 @@ impl<'a> SectionReader<'a> {
         Ok(value)
     }
 
+    /// AWE (T738): keep the object whose groups were just queued again as an
+    /// `Unknown` object with its raw groups, and report why.
+    fn preserve_raw_object(
+        &mut self,
+        type_name: &str,
+        error: &crate::error::DxfError,
+        document: &mut CadDocument,
+    ) -> Result<()> {
+        let (handle, owner, raw_codes) = self.read_unknown_object_full()?;
+        self.preserved_records.push(SectionRecoveryError {
+            message: format!(
+                "Preserved object {type_name} at handle {:#X} as raw DXF groups: {error}",
+                handle.value()
+            ),
+            context: DxfStreamContext {
+                record_type: Some(type_name.to_string()),
+                record_handle: Some(handle.value()),
+                ..DxfStreamContext::default()
+            },
+        });
+        document.objects.insert(
+            handle,
+            ObjectType::Unknown {
+                type_name: type_name.to_string(),
+                handle,
+                owner,
+                raw_dxf_codes: Some(raw_codes),
+                raw_dwg_data: None,
+                raw_dwg_handle_bits: 0,
+                raw_dwg_version: None,
+            },
+        );
+        Ok(())
+    }
+
     /// Read an unknown object, capturing handle, owner and all group-code pairs
     /// for lossless DXF round-trip.
     fn read_unknown_object_full(&mut self) -> Result<(Handle, Handle, Vec<(i32, String)>)> {
         let mut handle = Handle::NULL;
         let mut owner = Handle::NULL;
         let mut raw_codes: Vec<(i32, String)> = Vec::new();
+        // AWE (T738): the handle and the owner stand before the class data and
+        // outside the 102 groups. A 330 of `{ACAD_REACTORS` was taken for the
+        // owner, so a save moved it out of its group.
+        let mut in_group = false;
+        let mut in_class_data = false;
         while let Some(pair) = self.reader.read_pair()? {
             if pair.code == 0 {
                 self.reader.push_back(pair);
                 break;
             }
             match pair.code {
-                5 => {
-                    if let Ok(h) = u64::from_str_radix(&pair.value_string, 16) {
+                5 if handle == Handle::NULL && !in_class_data => {
+                    if let Ok(h) = u64::from_str_radix(pair.value_string.trim(), 16) {
                         handle = Handle::new(h);
                     }
                 }
-                330 => {
-                    // First 330 outside a 102-group is the owner.
-                    // Subsequent 330s inside reactor groups are stored as raw codes.
-                    if owner == Handle::NULL {
-                        if let Ok(h) = u64::from_str_radix(&pair.value_string, 16) {
-                            owner = Handle::new(h);
-                        }
-                    } else {
-                        raw_codes.push((pair.code, pair.value_string.clone()));
+                330 if owner == Handle::NULL && !in_group && !in_class_data => {
+                    if let Ok(h) = u64::from_str_radix(pair.value_string.trim(), 16) {
+                        owner = Handle::new(h);
                     }
                 }
                 _ => {
+                    match pair.code {
+                        100 => in_class_data = true,
+                        102 if !in_class_data => {
+                            in_group = pair.value_string.trim_start().starts_with('{');
+                        }
+                        _ => {}
+                    }
                     raw_codes.push((pair.code, pair.value_string.clone()));
                 }
             }
@@ -10111,6 +10234,7 @@ impl<'a> SectionReader<'a> {
             } else if pair.code == 0 && pair.value_string == "STYLE" {
                 self.reader.record_xdata(true);
                 if let Some(style) = self.read_textstyle_entry()? {
+                    self.standard_text_style |= style.name.eq_ignore_ascii_case("Standard");
                     // Shape-file styles all have an empty name; keep each one
                     // (as the DWG reader does) or every shape linetype but
                     // the last loses its shape file.
@@ -10425,10 +10549,14 @@ impl<'a> SectionReader<'a> {
                     // DXF names the dimension text style only by handle (group 340);
                     // resolve the name from the STYLE table, which is read first.
                     if !dimstyle.dimtxsty_handle.is_null() {
+                        // AWE (T740): a renamed Standard keeps its handle, which
+                        // may be the one of the seeded Standard. The file means
+                        // its own style.
                         if let Some(text_style) = document
                             .text_styles
                             .iter()
-                            .find(|style| style.handle == dimstyle.dimtxsty_handle)
+                            .filter(|style| style.handle == dimstyle.dimtxsty_handle)
+                            .max_by_key(|style| !style.name.eq_ignore_ascii_case("Standard"))
                         {
                             dimstyle.dimtxsty = text_style.name.clone();
                         }
@@ -14298,10 +14426,11 @@ impl<'a> SectionReader<'a> {
                     280 => value.orientation_on_both_grips = pair.as_i16().unwrap_or(0) != 0,
                     307 => value.value_set.description = pair.value_string.clone(),
                     96 => value.value_set.flags = pair.as_i32().unwrap_or(0),
-                    128 => value.value_set.minimum = pair.as_double().unwrap_or(0.0),
-                    129 => value.value_set.maximum = pair.as_double().unwrap_or(0.0),
-                    130 => value.value_set.increment = pair.as_double().unwrap_or(0.0),
-                    131 => value.value_set.values.push(pair.as_double().unwrap_or(0.0)),
+                    // AWE (T737): 141-144; 128-131 in older acadrust output.
+                    128 | 141 => value.value_set.minimum = pair.as_double().unwrap_or(0.0),
+                    129 | 142 => value.value_set.maximum = pair.as_double().unwrap_or(0.0),
+                    130 | 143 => value.value_set.increment = pair.as_double().unwrap_or(0.0),
+                    131 | 144 => value.value_set.values.push(pair.as_double().unwrap_or(0.0)),
                     _ => {
                         self.try_read_common_entity_code(&pair, &mut common)?;
                     }
@@ -20269,6 +20398,29 @@ impl<'a> SectionReader<'a> {
         // codes that collide with table-level ones (92, 90) are routed to the
         // cell value rather than the table header.
         let mut in_value = false;
+        // AWE (T742): the colour bits of the edges of the current cell with a 1
+        // in groups 285 to 289.
+        let mut hidden_edges = 0;
+        // AWE (T742): AutoCAD writes colour 0 with every hidden border; that is
+        // no colour of its own.
+        fn finish_cell(mut cell: TableCell, hidden_edges: i32) -> TableCell {
+            if let Some(style) = cell.style.as_mut() {
+                for (color_bit, border) in [
+                    (0x40, &style.top_border),
+                    (0x80, &style.right_border),
+                    (0x100, &style.bottom_border),
+                    (0x200, &style.left_border),
+                ] {
+                    if hidden_edges & color_bit != 0 && border.color == Color::ByBlock {
+                        style.override_flags &= !color_bit;
+                    }
+                }
+            }
+            cell
+        }
+        // AWE (T742): the table-level colour just read, which a true colour
+        // (group 358 higher) replaces.
+        let mut table_color = 0;
         // Ensure the current cell has at least one content to receive a value.
         fn ensure_content(cell: &mut TableCell) {
             if cell.contents.is_empty() {
@@ -20360,17 +20512,21 @@ impl<'a> SectionReader<'a> {
                         table.table_style_handle = Some(Handle::new(h));
                     }
                 }
+                // AWE (T742): groups 280 to 289 are integers, which `as_bool`
+                // does not read; the suppressed title came back as shown.
                 280 if cur.is_none() && table.legacy_style_override.is_some() => {
-                    if let (Some(style), Some(value)) =
-                        (table.legacy_style_override.as_mut(), pair.as_bool())
-                    {
+                    if let (Some(style), Some(value)) = (
+                        table.legacy_style_override.as_mut(),
+                        pair.as_i16().map(|v| v != 0),
+                    ) {
                         style.title_suppressed = Some(value);
                     }
                 }
                 281 if cur.is_none() => {
-                    if let (Some(style), Some(value)) =
-                        (table.legacy_style_override.as_mut(), pair.as_bool())
-                    {
+                    if let (Some(style), Some(value)) = (
+                        table.legacy_style_override.as_mut(),
+                        pair.as_i16().map(|v| v != 0),
+                    ) {
                         style.header_suppressed = Some(value);
                     }
                 }
@@ -20504,8 +20660,9 @@ impl<'a> SectionReader<'a> {
                 // ── Cells ──
                 171 => {
                     if let Some(c) = cur.take() {
-                        cells.push(c);
+                        cells.push(finish_cell(c, hidden_edges));
                     }
+                    hidden_edges = 0;
                     in_value = false;
                     pending_attribute_index = None;
                     let mut c = TableCell::new();
@@ -20753,6 +20910,7 @@ impl<'a> SectionReader<'a> {
                     if let Some(value) = pair.as_i16() {
                         let color = Color::from_index(value);
                         let mut consumed = false;
+                        table_color = 0;
                         if let Some(style) = table.legacy_style_override.as_mut() {
                             if pair.code == 64 {
                                 let expected = [0x0020, 0x0040, 0x0080]
@@ -20762,6 +20920,7 @@ impl<'a> SectionReader<'a> {
                                 if style.row_colors.len() < expected {
                                     style.row_colors.push(color);
                                     consumed = true;
+                                    table_color = 1;
                                 }
                             } else if pair.code == 63 {
                                 let expected = [0x0800, 0x1000, 0x2000]
@@ -20771,12 +20930,14 @@ impl<'a> SectionReader<'a> {
                                 if style.row_fill_colors.len() < expected {
                                     style.row_fill_colors.push(color);
                                     consumed = true;
+                                    table_color = 2;
                                 }
                             }
                         }
                         if !consumed {
                             if let Some(overrides) = table.legacy_border_colors.as_mut() {
                                 overrides.values.push(color);
+                                table_color = 3;
                             }
                         }
                     }
@@ -20793,6 +20954,43 @@ impl<'a> SectionReader<'a> {
                             68 => style.left_border.color = color,
                             69 => style.top_border.color = color,
                             _ => {}
+                        }
+                    }
+                }
+                // AWE (T742): the true colour of the group 358 below, which has
+                // the nearest index (AutoCAD 2023).
+                421..=424 | 426 | 427 if cur.is_none() => {
+                    let slot = match table_color {
+                        1 => table
+                            .legacy_style_override
+                            .as_mut()
+                            .and_then(|style| style.row_colors.last_mut()),
+                        2 => table
+                            .legacy_style_override
+                            .as_mut()
+                            .and_then(|style| style.row_fill_colors.last_mut()),
+                        3 => table
+                            .legacy_border_colors
+                            .as_mut()
+                            .and_then(|overrides| overrides.values.last_mut()),
+                        _ => None,
+                    };
+                    if let (Some(slot), Some(rgb)) = (slot, pair.as_i32_bits()) {
+                        *slot = Color::from_true_color_value(rgb);
+                    }
+                    table_color = 0;
+                }
+                421..=424 | 426 | 427 => {
+                    if let (Some(c), Some(rgb)) = (cur.as_mut(), pair.as_i32_bits()) {
+                        let style = c.style.get_or_insert_with(crate::entities::CellStyle::new);
+                        let color = Color::from_true_color_value(rgb);
+                        match pair.code {
+                            421 => style.background_color = color,
+                            422 => style.content_color = color,
+                            423 => style.right_border.color = color,
+                            424 => style.bottom_border.color = color,
+                            426 => style.left_border.color = color,
+                            _ => style.top_border.color = color,
                         }
                     }
                 }
@@ -20816,9 +21014,10 @@ impl<'a> SectionReader<'a> {
                     }
                 }
                 283 if cur.is_none() => {
-                    if let (Some(style), Some(value)) =
-                        (table.legacy_style_override.as_mut(), pair.as_bool())
-                    {
+                    if let (Some(style), Some(value)) = (
+                        table.legacy_style_override.as_mut(),
+                        pair.as_i16().map(|v| v != 0),
+                    ) {
                         style.row_fill_none.push(value);
                     }
                 }
@@ -20842,6 +21041,18 @@ impl<'a> SectionReader<'a> {
                     if let (Some(c), Some(value)) =
                         (cur.as_mut(), pair.as_i16().map(|value| value != 0))
                     {
+                        // AWE (T742): 1 is a hidden border. Earlier AWE builds
+                        // wrote 1 for a visible one, in cells without the edge
+                        // flags (172) AutoCAD gives every edge of its own.
+                        let hidden = value != (c.edge_flags == 0);
+                        if value {
+                            hidden_edges |= match pair.code {
+                                285 => 0x80,
+                                286 => 0x100,
+                                288 => 0x200,
+                                _ => 0x40,
+                            };
+                        }
                         let style = c.style.get_or_insert_with(crate::entities::CellStyle::new);
                         let border = match pair.code {
                             285 => &mut style.right_border,
@@ -20849,7 +21060,7 @@ impl<'a> SectionReader<'a> {
                             288 => &mut style.left_border,
                             _ => &mut style.top_border,
                         };
-                        border.invisible = !value;
+                        border.invisible = hidden;
                     }
                 }
                 331 => {
@@ -20880,7 +21091,7 @@ impl<'a> SectionReader<'a> {
             }
         }
         if let Some(c) = cur.take() {
-            cells.push(c);
+            cells.push(finish_cell(c, hidden_edges));
         }
 
         // Assemble columns/rows and distribute the row-major cell stream.
@@ -20934,6 +21145,8 @@ impl<'a> SectionReader<'a> {
         }
         // The entity record carries merges only as per-cell dimensions.
         table.sync_merged_ranges_from_cells();
+        // AWE (T742): borders AutoCAD keeps in the next cell.
+        table.join_flat_edges();
         Ok(Some(table))
     }
 
@@ -21872,7 +22085,9 @@ impl<'a> SectionReader<'a> {
             }
         }
 
-        let mut ts = TableStyle::new("Standard");
+        // AWE (T742): the name comes from the dictionary, after the OBJECTS
+        // section (`CadDocument::name_table_styles`).
+        let mut ts = TableStyle::new("");
         let mut raw_dxf_codes = Vec::new();
         let mut rows = Vec::<RowCellStyle>::with_capacity(3);
         let mut saw_name = false;
@@ -21894,8 +22109,8 @@ impl<'a> SectionReader<'a> {
                         ts.owner_handle = Handle::new(h);
                     }
                 }
-                3 => {
-                    ts.name = pair.value_string.clone();
+                3 if !saw_name => {
+                    ts.description = pair.value_string.clone();
                     saw_name = true;
                 }
                 70 => {

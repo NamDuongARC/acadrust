@@ -3416,6 +3416,9 @@ pub struct TableEntityData {
     pub legacy_border_colors: Option<LegacyBorderOverrides<Color>>,
     pub legacy_border_line_weights: Option<LegacyBorderOverrides<LineWeight>>,
     pub legacy_border_visibility: Option<LegacyBorderOverrides<bool>>,
+    /// AWE (T742): the record has the cell borders of an earlier AWE build
+    /// (R2000 to R2007), which AutoCAD rejects.
+    pub borders_of_old_awe: bool,
 }
 
 fn cell_value_type(code: i32) -> CellValueType {
@@ -3644,7 +3647,7 @@ fn read_cell_style(reader: &mut DwgMergedReader) -> Option<CellStyle> {
             let border = read_border(reader);
             match edge {
                 1 => style.top_border = border,
-                2 => style.right_border = border,
+                0x20 => style.right_border = border,
                 4 => style.bottom_border = border,
                 8 => style.left_border = border,
                 _ => style.additional_borders.push((edge, border)),
@@ -3863,8 +3866,10 @@ fn read_table_cell_data(
     reader: &mut DwgMergedReader,
     version: DwgVersion,
     dxf_version: DxfVersion,
-) -> TableCell {
+    old_awe: bool,
+) -> (TableCell, bool) {
     let mut cell = TableCell::new();
+    let mut old_borders = false;
     let ctype = reader.read_bit_short(); // 1 = text, 2 = block
     cell.cell_type = if ctype == 2 {
         CellType::Block
@@ -3908,13 +3913,32 @@ fn read_table_cell_data(
         _ => {}
     }
 
-    // Per-cell style override block (each conditional gated on the override
-    // flags; the grid line-weight bit gates both the weight and the visibility
-    // read, mirroring the source exactly to stay byte-aligned).
+    // Per-cell style override block, each value gated on its own bit of the
+    // override flags. AWE (T742): the visibility of an edge has a bit of its
+    // own (0x4000 top, 0x8000 right, 0x10000 bottom, 0x20000 left) and is 0 for
+    // a visible edge, as in a 2004 drawing AutoCAD 2023 saved.
     if reader.read_bit() {
         let flags = reader.read_bit_long();
         let mut style = CellStyle::new();
-        style.override_flags = flags;
+        // In memory the line-weight bit also stands for the visibility.
+        style.override_flags = flags | ((flags >> 4) & 0x3C00);
+        // AWE (T742): earlier AWE builds wrote the visibility after the line
+        // weight without its bit. A cell with no edge flags came from the
+        // R2010+ layout and has 1 for a visible edge; one with edge flags was
+        // copied from a flat cell of AutoCAD and has its value, 0. The latter
+        // looks like a weight alone, so only the record as a whole tells
+        // (`old_awe`, see `read_table`).
+        let unnamed = flags & 0x3C00 != 0 && flags & 0x3C000 == 0;
+        let inverted = unnamed && cell.edge_flags == 0;
+        let unnamed_values = inverted || (old_awe && unnamed);
+        // AutoCAD names every edge with an override in the edge flags, and
+        // rejects a drawing with a cell that leaves one out, as those builds
+        // did. With only colours nothing else tells: the values are all there.
+        old_borders =
+            unnamed_values || crate::entities::table::flat_edges(flags) & !cell.edge_flags != 0;
+        if unnamed_values {
+            style.override_flags |= crate::entities::table::flat_visibility_bits(flags);
+        }
         // The legacy layout's bits, as a cell read from DXF keeps them.
         style.legacy_override_bits = true;
         style.property_flags |= crate::entities::table::legacy_override_properties(flags);
@@ -3951,8 +3975,13 @@ fn read_table_cell_data(
             if flags & lw_bit != 0 {
                 border.line_weight = crate::types::LineWeight::from_value(reader.read_bit_short());
             }
-            if flags & lw_bit != 0 {
-                border.invisible = reader.read_bit_short() == 0;
+            if flags & (lw_bit << 4) != 0 {
+                border.invisible = reader.read_bit_short() != 0;
+                if flags & lw_bit == 0 {
+                    border.line_weight = crate::types::LineWeight::ByBlock;
+                }
+            } else if unnamed_values && flags & lw_bit != 0 {
+                border.invisible = (reader.read_bit_short() != 0) != inverted;
             }
         }
         cell.style = Some(style);
@@ -3967,7 +3996,7 @@ fn read_table_cell_data(
         cell.contents.push(content);
     }
 
-    cell
+    (cell, old_borders)
 }
 
 fn read_legacy_table_style_override(reader: &mut DwgMergedReader) -> LegacyTableStyleOverride {
@@ -4068,10 +4097,38 @@ fn read_legacy_border_visibility(reader: &mut DwgMergedReader) -> LegacyBorderOv
 
 /// Read a full ACAD_TABLE entity: the insert base plus, on R2010+, the inline
 /// table content.
+///
+/// AWE (T742): a flat record (before R2010) that does not end where its data
+/// ends is read again with the borders as earlier AWE builds wrote them, and
+/// that reading is taken when it does end there.
 pub fn read_table(
     reader: &mut DwgMergedReader,
     version: DwgVersion,
     dxf_version: DxfVersion,
+) -> TableEntityData {
+    if version.r2010_plus() {
+        return read_table_as(reader, version, dxf_version, false);
+    }
+    let mut again = reader.clone();
+    let mut data = read_table_as(reader, version, dxf_version, false);
+    if reader.main_ends_here() {
+        return data;
+    }
+    let old = read_table_as(&mut again, version, dxf_version, true);
+    if old.borders_of_old_awe && again.main_ends_here() {
+        *reader = again;
+        return old;
+    }
+    // Neither reading fits, so the cells may be wrong: the source bytes stay.
+    data.borders_of_old_awe = false;
+    data
+}
+
+fn read_table_as(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+    dxf_version: DxfVersion,
+    old_awe: bool,
 ) -> TableEntityData {
     let insert = read_insert(reader, version);
 
@@ -4099,6 +4156,7 @@ pub fn read_table(
     let mut legacy_border_colors = None;
     let mut legacy_border_line_weights = None;
     let mut legacy_border_visibility = None;
+    let mut borders_of_old_awe = false;
 
     if version.r2010_plus() {
         unknown_byte = reader.read_byte();
@@ -4185,7 +4243,8 @@ pub fn read_table(
         style_handle = reader.read_handle();
         for ri in 0..(nrows as usize) {
             for _ in 0..ncols {
-                let cell = read_table_cell_data(reader, version, dxf_version);
+                let (cell, old) = read_table_cell_data(reader, version, dxf_version, old_awe);
+                borders_of_old_awe |= old;
                 rows[ri].cells.push(cell);
             }
         }
@@ -4229,6 +4288,7 @@ pub fn read_table(
         legacy_border_colors,
         legacy_border_line_weights,
         legacy_border_visibility,
+        borders_of_old_awe,
     }
 }
 
